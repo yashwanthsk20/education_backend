@@ -40,6 +40,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const XLSX = require('xlsx');
+ const nodemailer = require('nodemailer');
 
 const dns = require('dns'); 
 const { execFileSync } = require('child_process');
@@ -92,8 +93,17 @@ app.use(cors({
   },
   credentials: true,
 }));
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({
+  limit: '10mb',
+  // keep the raw bytes for webhook signature verification (RazorpayX payout webhooks)
+  verify: (req, res, buf) => { if (req.originalUrl.startsWith('/api/webhooks/')) req.rawBody = buf; },
+}));
 app.use(express.urlencoded({ extended: true }));
+
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api')) console.log(`[REQ] ${req.method} ${req.originalUrl}`);
+  next();
+});
 
 /* ============================================================================
  *  UPLOADS (slider/banner images, college images, profile photos)
@@ -205,7 +215,37 @@ const studentSchema = new Schema({
   },
   resetToken: { type: String },
   resetTokenExpiry: { type: Date },
+  resetCodeHash: { type: String },               // HMAC of the code, never the code itself
+  resetCodeExpiry: { type: Date },
+  resetCodeAttempts: { type: Number, default: 0 },
+  resetCodeSentAt: { type: Date },
+ 
   isActive: { type: Boolean, default: true },
+
+  // Admission details - written by admin only (Referral Levels & Payouts page)
+  admission: {
+    status: { type: String, enum: ['none', 'admitted'], default: 'none' },
+    college: { type: String, default: '' },
+    course: { type: String, default: '' },
+    admittedAt: { type: Date },
+    commissionAmount: { type: Number, default: 0 },
+    note: { type: String, default: '' },
+    markedBy: { type: Schema.Types.ObjectId, ref: 'Admin' },
+  },
+  // Cached RazorpayX contact / fund-account ids (so payouts don't recreate them)
+  // Referral Terms & Conditions agreement - must be accepted before the student can refer / earn
+  referralAgreement: {
+    accepted: { type: Boolean, default: false },
+    privacyConsent: { type: Boolean, default: false },
+    version: { type: String, default: '' },
+    acceptedAt: { type: Date },
+    ip: { type: String, default: '' },
+    emailedAt: { type: Date },
+  },
+  rzpx: {
+    contactId: { type: String, default: '' },
+    fundAccounts: { type: Schema.Types.Mixed, default: {} },
+  },
 }, { timestamps: true });
 
 // Indexes: email/referralCode already unique-indexed via schema; add createdAt for
@@ -304,6 +344,8 @@ const AssessmentQuestion = model('AssessmentQuestion', assessmentQuestionSchema)
 // this is the data source behind the "admin assessment builder" / "career
 // database" advanced-plan features.
 const careerFieldSchema = new Schema({
+  // { [levelKey]: [{ title, detail }] } - first item in each list = best path
+  pathways: { type: Schema.Types.Mixed, default: {} },
   name: { type: String, required: true, unique: true }, // e.g. 'Engineering & Technology'
   stream: { type: String, default: '' },
   careers: [{
@@ -317,6 +359,8 @@ const careerFieldSchema = new Schema({
   }],
   workStyle: { type: String, default: '' },
   growth: { type: String, default: '' },
+    // { [levelKey]: [{ title, detail }] } - first item in each list = "best path"
+  pathways: { type: Schema.Types.Mixed, default: {} },
   isActive: { type: Boolean, default: true },
 }, { timestamps: true });
 
@@ -344,10 +388,11 @@ const assessmentResultSchema = new Schema({
   // Multi-section assessment fields (current frontend)
   studentInfo: { type: Schema.Types.Mixed, default: {} },     // { fullName, className, schoolName, city }
   academicProfile: { type: Schema.Types.Mixed, default: {} }, // { board, currentStream, favoriteSubject, marksBand }
+  educationLevel: { type: String, default: '' },
   careerValues: [{ type: String }],                            // selected value keys, e.g. ['creativity','learning']
   scores: { type: Schema.Types.Mixed, default: {} },           // { 'Engineering & Technology': 8, ... }
   result: { type: Schema.Types.Mixed, default: {} },           // { archetype, topField, secondField, top10Careers, top3Careers, stream, courses, roadmap, strengths, growthAreas }
-
+  educationLevel: { type: String, default: '' },
   recommendedStreams: [{ type: String }],
   isFreeViaSubscription: { type: Boolean, default: false },
   paymentId: { type: Schema.Types.ObjectId, ref: 'Payment' },
@@ -675,6 +720,225 @@ function toDisplayName(fullName) {
 const Review = model('Review', reviewSchema);
 
 /* ============================================================================
+ *  MULTI-LEVEL REFERRAL NETWORK  (levels, cashback wallet, admission
+ *  commission, trip milestones, Razorpay payouts)
+ * ----------------------------------------------------------------------------
+ *  LEVEL RULES
+ *   - A student who joined WITHOUT a referral code is Level 0 (the root).
+ *   - Whoever they refer is Level 1, whoever Level 1 refers is Level 2, etc.
+ *   - When a referred student SUBSCRIBES, the DIRECT referrer earns the
+ *     direct cashback (default Rs 1000).
+ *   - When a LEVEL 2 student subscribes, the Level 0 root also earns an
+ *     override (default 20% of the direct cashback). From Level 3 onwards
+ *     only the direct referrer earns - there is no override for Level 0.
+ *   - Admission commission is added by admin once a candidate is admitted.
+ *  All numbers are editable by admin (ReferralSettings) - nothing is hard-coded.
+ * ==========================================================================*/
+
+const referralSettingsSchema = new Schema({
+  key: { type: String, default: 'default', unique: true },
+  directAmount: { type: Number, default: 1000 },     // cashback to the direct referrer per subscribed candidate
+  overridePercent: { type: Number, default: 20 },    // % of directAmount to the Level 0 root...
+  overrideLevel: { type: Number, default: 2 },       // ...only when the subscriber is at this level
+  admissionCommission: { type: Number, default: 0 }, // default commission pre-filled in the admission form
+  resortTarget: { type: Number, default: 10 },       // subscribed direct referrals -> resort trip
+  internationalTarget: { type: Number, default: 25 },// subscribed direct referrals -> international trip
+  minPayout: { type: Number, default: 1 },
+  videoUrl: { type: String, default: '' },           // client's referral explainer video (YouTube / Vimeo / .mp4)
+  videoTitle: { type: String, default: 'How Refer & Earn works' },
+  videoDescription: { type: String, default: '' },
+}, { timestamps: true });
+const ReferralSettings = model('ReferralSettings', referralSettingsSchema);
+
+async function getReferralSettings() {
+  return ReferralSettings.findOneAndUpdate(
+    { key: 'default' },
+    { $setOnInsert: { key: 'default' } },
+    { new: true, upsert: true, setDefaultsOnInsert: true }
+  ).lean();
+}
+
+const referralEarningSchema = new Schema({
+  beneficiary: { type: Schema.Types.ObjectId, ref: 'Student', required: true },
+  sourceStudent: { type: Schema.Types.ObjectId, ref: 'Student', required: true }, // the candidate who triggered it
+  kind: { type: String, enum: ['subscription', 'subscription_override', 'admission'], required: true },
+  level: { type: Number, default: 1 },          // level of the sourceStudent in the tree
+  amount: { type: Number, required: true },
+  status: { type: String, enum: ['approved', 'processing', 'paid', 'cancelled'], default: 'approved' },
+  payout: { type: Schema.Types.ObjectId, ref: 'ReferralPayout' },
+  paidAt: { type: Date },
+  note: { type: String, default: '' },
+}, { timestamps: true });
+// one reward of each kind per (beneficiary, candidate) - makes crediting idempotent
+referralEarningSchema.index({ beneficiary: 1, sourceStudent: 1, kind: 1 }, { unique: true });
+referralEarningSchema.index({ beneficiary: 1, status: 1 });
+referralEarningSchema.index({ createdAt: -1 });
+const ReferralEarning = model('ReferralEarning', referralEarningSchema);
+
+const referralPayoutSchema = new Schema({
+  student: { type: Schema.Types.ObjectId, ref: 'Student', required: true },
+  amount: { type: Number, required: true },
+  mode: { type: String, enum: ['NEFT', 'IMPS', 'UPI'], required: true },
+  status: { type: String, enum: ['processing', 'processed', 'failed', 'reversed', 'cancelled'], default: 'processing' },
+  rzpStatus: { type: String, default: '' },
+  razorpayPayoutId: { type: String, default: '' },
+  razorpayFundAccountId: { type: String, default: '' },
+  utr: { type: String, default: '' },
+  failureReason: { type: String, default: '' },
+  initiatedBy: { type: Schema.Types.ObjectId, ref: 'Admin' },
+  earningsCount: { type: Number, default: 0 },
+}, { timestamps: true });
+referralPayoutSchema.index({ createdAt: -1 });
+referralPayoutSchema.index({ student: 1, createdAt: -1 });
+referralPayoutSchema.index({ razorpayPayoutId: 1 });
+const ReferralPayout = model('ReferralPayout', referralPayoutSchema);
+
+// Walks UP the referral chain. Returns [directReferrer, theirReferrer, ... root].
+// chain.length === the student's own level (root = 0). Loop-safe and depth-capped.
+async function getReferralChain(student, maxDepth = 30) {
+  const chain = [];
+  const seen = new Set([String(student._id)]);
+  let code = student.referredBy;
+  while (code && chain.length < maxDepth) {
+    const parent = await Student.findOne({ referralCode: code }).select('_id fullName referredBy referralCode').lean();
+    if (!parent || seen.has(String(parent._id))) break;
+    seen.add(String(parent._id));
+    chain.push(parent);
+    code = parent.referredBy;
+  }
+  return chain;
+}
+
+async function addEarning(doc) {
+  // Only students who accepted the Referral Terms are eligible to earn
+  const eligible = await Student.exists({ _id: doc.beneficiary, 'referralAgreement.accepted': true, 'referralAgreement.version': REFERRAL_TERMS_VERSION });
+  if (!eligible) return null;
+  try {
+    return await ReferralEarning.create(doc);
+  } catch (err) {
+    if (err && err.code === 11000) return null; // already credited - idempotent
+    throw err;
+  }
+}
+
+// Called when a referred student's subscription becomes active.
+async function creditSubscriptionRewards(studentId) {
+  const student = await Student.findById(studentId).select('_id referredBy fullName').lean();
+  if (!student || !student.referredBy) return;
+  const chain = await getReferralChain(student);
+  if (!chain.length) return;
+  const settings = await getReferralSettings();
+  const level = chain.length; // level of the student who just subscribed
+
+  await addEarning({
+    beneficiary: chain[0]._id, sourceStudent: student._id, kind: 'subscription',
+    level, amount: settings.directAmount,
+  });
+
+  // Level 0 root earns the override ONLY when the subscriber is exactly at the override level (default 2).
+  if (level === settings.overrideLevel && chain[level - 1]) {
+    const amount = Math.round((settings.directAmount * settings.overridePercent) / 100);
+    if (amount > 0) {
+      await addEarning({
+        beneficiary: chain[level - 1]._id, sourceStudent: student._id, kind: 'subscription_override',
+        level, amount,
+      });
+    }
+  }
+}
+
+// Called by admin when a candidate's admission is confirmed.
+async function creditAdmissionCommission(student, amount, adminId) {
+  if (!student.referredBy || !(amount > 0)) return null;
+  const chain = await getReferralChain(student);
+  if (!chain.length) return null;
+  return addEarning({
+    beneficiary: chain[0]._id, sourceStudent: student._id, kind: 'admission',
+    level: chain.length, amount, note: 'Admission commission',
+  });
+}
+
+/* ---------------- RazorpayX payouts (NEFT / IMPS / UPI) ---------------- */
+// Uses the same key id/secret as checkout. Needs RAZORPAYX_ACCOUNT_NUMBER (your RazorpayX current account number).
+async function rzpRequest(method, urlPath, body, extraHeaders = {}) {
+  const auth = Buffer.from(`${process.env.RAZORPAY_KEY_ID}:${process.env.RAZORPAY_KEY_SECRET}`).toString('base64');
+  const r = await fetch('https://api.razorpay.com/v1' + urlPath, {
+    method,
+    headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json', ...extraHeaders },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const e = new Error(data?.error?.description || `Razorpay error ${r.status}`);
+    e.status = r.status; e.data = data;
+    throw e;
+  }
+  return data;
+}
+
+async function ensureFundAccount(student, mode) {
+  const k = student.kyc || {};
+  const isUpi = mode === 'UPI';
+  const fingerprint = crypto.createHash('sha256')
+    .update(isUpi ? `upi:${k.upiId}` : `bank:${k.accountNumber}:${k.ifsc}:${k.accountHolderName}`)
+    .digest('hex').slice(0, 24);
+
+  let contactId = student.rzpx?.contactId;
+  if (!contactId) {
+    const contact = await rzpRequest('POST', '/contacts', {
+      name: k.accountHolderName || student.fullName,
+      email: student.email, contact: student.phone,
+      type: 'customer', reference_id: String(student._id),
+    });
+    contactId = contact.id;
+    await Student.updateOne({ _id: student._id }, { $set: { 'rzpx.contactId': contactId } });
+  }
+
+  const existing = student.rzpx?.fundAccounts?.[fingerprint];
+  if (existing) return existing;
+
+  const fa = await rzpRequest('POST', '/fund_accounts', isUpi
+    ? { contact_id: contactId, account_type: 'vpa', vpa: { address: k.upiId } }
+    : { contact_id: contactId, account_type: 'bank_account',
+        bank_account: { name: k.accountHolderName, ifsc: k.ifsc, account_number: k.accountNumber } });
+  await Student.updateOne({ _id: student._id }, { $set: { [`rzpx.fundAccounts.${fingerprint}`]: fa.id } });
+  return fa.id;
+}
+
+// Applies a Razorpay payout entity ({id,status,utr,failure_reason}) to our records. Idempotent.
+async function applyPayoutStatus(payout, entity) {
+  const rzp = String(entity.status || '').toLowerCase();
+  payout.rzpStatus = rzp;
+  if (entity.utr) payout.utr = entity.utr;
+
+  if (rzp === 'processed') {
+    if (payout.status !== 'processed') {
+      payout.status = 'processed';
+      await ReferralEarning.updateMany({ payout: payout._id, status: 'processing' }, { status: 'paid', paidAt: new Date() });
+    }
+  } else if (['failed', 'reversed', 'rejected', 'cancelled'].includes(rzp)) {
+    if (!['failed', 'reversed', 'cancelled'].includes(payout.status)) {
+      payout.status = rzp === 'reversed' ? 'reversed' : rzp === 'cancelled' ? 'cancelled' : 'failed';
+      payout.failureReason = entity.failure_reason || entity.status_details?.description || rzp;
+      // money did not leave - put the earnings back in the wallet
+      await ReferralEarning.updateMany({ payout: payout._id, status: { $in: ['processing', 'paid'] } },
+        { $set: { status: 'approved' }, $unset: { payout: 1, paidAt: 1 } });
+    }
+  } else {
+    payout.status = 'processing'; // queued / pending / processing
+  }
+  await payout.save();
+  return payout;
+}
+
+function maskAccount(n) {
+  const s = String(n || '');
+  return s ? 'XXXXXX' + s.slice(-4) : '';
+}
+function escapeRegex(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function shortName(name) { return toDisplayName(name); }
+
+/* ============================================================================
  *  AUTH HELPERS (kept inline - not a separate middleware file)
  * ==========================================================================*/
 function generateToken(payload) {
@@ -779,6 +1043,11 @@ async function activateSubscription(payment, plan) {
     { referredStudent: payment.student, type: 'subscription', status: 'pending' },
     { status: 'converted' }
   );
+  // Multi-level cashback: only for real (paid) subscriptions, never 100%-off promo ones
+  if (payment.amount > 0) {
+    try { await creditSubscriptionRewards(payment.student); }
+    catch (e) { console.error('[Referral rewards failed]', e.message); }
+  }
   return sub;
 }
 
@@ -880,6 +1149,199 @@ function cached(keyPrefix, handler) {
 /* ============================================================================
  *  SEED DEFAULT ADMIN + SUBSCRIPTION PLANS ON STARTUP
  * ==========================================================================*/
+/* ----------------------------------------------------------------------------
+ *  EDUCATION LEVELS (dynamic) + NEXT-STEP PATHWAYS
+ *  Admin can add any level (10th, 11th, 12th, Degree, Diploma, PG ...).
+ *  Each CareerField stores pathways per level key. First item = best path.
+ * --------------------------------------------------------------------------*/
+const educationLevelSchema = new Schema({
+  key: { type: String, required: true, unique: true, lowercase: true, trim: true },
+  label: { type: String, required: true },
+  subtitle: { type: String, default: '' },
+  nextStepLabel: { type: String, default: '' },
+  order: { type: Number, default: 0 },
+  isActive: { type: Boolean, default: true },
+}, { timestamps: true });
+const EducationLevel = model('EducationLevel', educationLevelSchema);
+
+const LEVEL_KEY_RE = /^[a-z0-9-]+$/;
+
+const DEFAULT_LEVELS = [
+  { key: '10th', label: '10th Standard (SSLC)', subtitle: 'Find the best stream or diploma after 10th', nextStepLabel: 'After 10th (SSLC)', order: 1 },
+  { key: '11th', label: '11th Standard (1st PU)', subtitle: 'Plan your entrance prep and subject focus', nextStepLabel: 'During 11th (1st PU)', order: 2 },
+  { key: '12th', label: '12th / PU / +2', subtitle: 'Find the best degree or course after 12th', nextStepLabel: 'After 12th (PU / +2)', order: 3 },
+  { key: 'degree', label: 'Degree / Graduation', subtitle: 'Find the best masters, exam or job route', nextStepLabel: 'After Degree', order: 4 },
+];
+
+const P = (...pairs) => pairs.map(([title, detail]) => ({ title, detail }));
+
+const DEFAULT_PATHWAYS = {
+  'Engineering & Technology': {
+    '10th': P(
+      ['Science (PCM) in 11th–12th PU', 'The strongest route to B.E./B.Tech via KCET, JEE Main or COMEDK. Keep Maths and Physics strong; consider Computer Science as an extra subject.'],
+      ['Diploma in Engineering (Polytechnic)', '3-year diploma with early hands-on skills; join B.E. in the 2nd year through lateral entry.'],
+      ['ITI / technical trades', 'Short, job-oriented training for electrician, fitter, electronics and similar trades.'],
+    ),
+    '11th': P(
+      ['Stay on PCM and start KCET / JEE / COMEDK preparation', 'Build strong Maths and Physics basics now; take regular mock tests from the 2nd PU start.'],
+      ['Learn coding or electronics alongside PU', 'Python, basic web development or Arduino projects strengthen your profile for any engineering branch.'],
+      ['Backup plan: BCA / B.Sc. Computer Science', 'Keep this route in mind in case the entrance rank does not match your branch choice.'],
+    ),
+    '12th': P(
+      ['B.E. / B.Tech (CSE, ECE, Mechanical, Civil)', 'Apply through KCET, JEE Main or COMEDK. Pick the branch that matches your interest, not only the cutoff.'],
+      ['BCA → MCA', 'Software-focused route for coding careers without heavy entrance pressure.'],
+      ['B.Sc. Computer Science / Electronics', "Strong fundamentals before a master's degree or a tech job."],
+    ),
+    degree: P(
+      ['M.Tech / MCA via GATE or PGCET', 'Deepen a specialization such as AI, VLSI, Data Science or Structural Engineering.'],
+      ['Job-ready upskilling + campus placement', 'Cloud, full-stack, data or embedded certifications make fresh graduates much more hireable.'],
+      ['MS abroad or MBA (Tech Management)', 'For research-heavy careers or a move into tech leadership.'],
+    ),
+  },
+  'Medicine & Healthcare': {
+    '10th': P(
+      ['Science (PCB / PCMB) in 11th–12th PU', 'Required for MBBS, BDS, nursing, pharmacy and allied health. Build Biology and Chemistry fundamentals now.'],
+      ['Paramedical diploma (DMLT, Radiology, OT Technician)', 'Shorter, job-ready healthcare programmes after 10th.'],
+      ['Science (PCMB) to keep options open', 'Covers both medical and engineering paths if you are still deciding.'],
+    ),
+    '11th': P(
+      ['Focus on Biology and Chemistry and begin NEET preparation', 'NCERT-based study plus weekly tests during 11th and 12th is the proven route.'],
+      ['Join a NEET foundation course or test series', 'Structured practice helps you cover the syllabus in time.'],
+      ['Backup plan: allied health (B.Sc. Nursing, BPT, B.Pharm)', 'Strong careers with shorter training if NEET rank falls short.'],
+    ),
+    '12th': P(
+      ['MBBS / BDS / BAMS through NEET-UG', 'Consider BDS, BAMS and BHMS as alternative routes into medicine.'],
+      ['B.Sc. Nursing / BPT / B.Pharm', 'High-demand healthcare careers with shorter training than MBBS.'],
+      ['B.Sc. Allied Health (Lab Tech, Nutrition, Optometry)', 'Diagnostic and wellness careers that work alongside hospitals and clinics.'],
+    ),
+    degree: P(
+      ['MD / MS through NEET-PG (for MBBS graduates)', 'Choose a specialization based on interest and lifestyle.'],
+      ['M.Sc. / MPT / M.Pharm in your field', 'Specialize in clinical, research or industry roles.'],
+      ['Public health or hospital administration (MPH / MHA)', 'Leadership and management route in healthcare.'],
+    ),
+  },
+  'Commerce & Business': {
+    '10th': P(
+      ['Commerce stream in 11th–12th PU', 'Accountancy, Business Studies, Economics. Choose Maths or Computer Science as an elective for analytics or CA options.'],
+      ['Diploma in Accounting / Business Studies', 'A practical early route into accounts and office roles.'],
+      ['Science (PCM) with Economics', 'Keeps both business and technology options open.'],
+    ),
+    '11th': P(
+      ['Choose electives smartly (Maths / Computer Science)', 'Opens analytics, CA and management paths later.'],
+      ['Start CA Foundation preparation early', 'Register after 12th, but begin accounts and law basics now.'],
+      ['Build Excel, Tally and small business-project experience', 'Practical skills that stand out in any commerce career.'],
+    ),
+    '12th': P(
+      ['B.Com / BBA / BBM', 'Flexible degrees for finance, marketing, HR and management; add an elective focus from year 2.'],
+      ['CA / CS / CMA Foundation', 'Professional routes you can start right after 12th alongside a degree.'],
+      ['Integrated management programmes (IPMAT, CUET)', 'Top-institute programmes leading directly to an MBA.'],
+    ),
+    degree: P(
+      ['MBA via CAT / KMAT / PGCET', 'Choose Finance, Marketing, HR or Business Analytics to match your strengths.'],
+      ['CA Intermediate / CMA / CFA', 'Professional certifications that raise salary and credibility.'],
+      ['Analyst roles + certifications', 'Financial modelling, digital marketing or data analytics certificates help you land a first job.'],
+    ),
+  },
+  'Arts & Humanities': {
+    '10th': P(
+      ['Arts / Humanities in 11th–12th PU', 'History, Political Science, Economics, Sociology and Languages build the base for law, civil services, journalism and psychology.'],
+      ['Commerce with Economics', 'Balanced choice if you like social subjects but want business options too.'],
+      ['Diploma in Journalism / Languages / Fine Arts', 'Early skill-based routes for media and communication careers.'],
+    ),
+    '11th': P(
+      ['Choose a humanities combination that fits your target (law, UPSC, media)', 'Pair History, Political Science and Economics for civil services or law.'],
+      ['Start reading and CLAT / CUET basics', 'Daily newspaper reading and logical reasoning practice pay off quickly.'],
+      ['Build a writing and debate portfolio', 'Blogs, school magazines and debates strengthen any arts career.'],
+    ),
+    '12th': P(
+      ['BA LLB (5-year) through CLAT / CUET', 'The main route to a law career; prepare early for the best colleges.'],
+      ['BA (Political Science / Psychology / Economics / Sociology)', 'Foundation for civil services, research, counselling and policy work.'],
+      ['BJMC / Mass Communication', 'For journalism, media, PR and content careers.'],
+    ),
+    degree: P(
+      ['LLB / LLM or MA in your subject', 'Specialize for legal practice, academia or policy research.'],
+      ['UPSC / KPSC civil services or UGC NET', 'Long-term public service and teaching routes.'],
+      ['M.Sc. Psychology / PG Journalism', 'Professional postgraduate routes into counselling and media.'],
+    ),
+  },
+  'Design & Creative Media': {
+    '10th': P(
+      ['Any PU stream plus a design portfolio', 'Design entrances accept all streams; take PCM if you may want Architecture. Start a sketching or digital portfolio now.'],
+      ['Diploma in Design / Animation / Interior Design', 'Hands-on creative training right after 10th.'],
+      ['Short courses in graphic design, photography, video editing', 'Low-cost way to test your interest and grow your portfolio.'],
+    ),
+    '11th': P(
+      ['Build your portfolio and learn tools (Figma, Photoshop, Blender)', 'A strong portfolio matters as much as exam marks.'],
+      ['Prepare for UCEED / NID DAT / NIFT', 'Practice drawing, visual reasoning and design aptitude from now.'],
+      ['If Architecture interests you, keep Maths and start NATA practice', 'NATA needs Maths in 12th.'],
+    ),
+    '12th': P(
+      ['B.Des through UCEED / NID DAT / NIFT', 'Main route into UX, product, fashion and communication design.'],
+      ['B.Arch through NATA / JEE Paper 2', 'For architecture; Maths in 12th required.'],
+      ['BFA / Animation & Multimedia degree', 'For fine arts, animation, VFX, game art and film careers.'],
+    ),
+    degree: P(
+      ['M.Des via CEED / NID', 'Specialize in UX, product, communication or animation design.'],
+      ['Portfolio-led job (UX, graphic, motion design)', 'Build 4–5 strong case studies and apply to studios and product companies.'],
+      ['PG diploma in animation / VFX / game design', 'Fast, skill-focused route into creative industries.'],
+    ),
+  },
+  'Science & Research': {
+    '10th': P(
+      ['Science (PCM / PCB / PCMB) in 11th–12th PU', 'Pick the combination for the subject you enjoy most; PCMB keeps every science option open.'],
+      ['Science with Computer Science / Statistics', 'Ideal for data, AI and research-based careers.'],
+      ['Olympiads and science talent exams', 'Build research exposure early.'],
+    ),
+    '11th': P(
+      ['Pick a focus subject and start small research projects', 'Science fairs and lab projects build a strong profile.'],
+      ['Prepare for CUET / IISER IAT / NEST', 'Begin concept-level preparation in 11th, practice tests in 12th.'],
+      ['Join Olympiads or science clubs', 'Great exposure and a clear signal for top institutes.'],
+    ),
+    '12th': P(
+      ['B.Sc. / Integrated M.Sc. (CUET, IISER IAT, NEST)', 'Main route to research careers with strong lab exposure.'],
+      ['B.Sc. Statistics / Data Science / Mathematics', 'In-demand analytical degrees leading to data and AI roles.'],
+      ['B.Sc. (Hons) in Physics, Chemistry, Biology or Environmental Science', 'Subject-focused degrees leading to M.Sc., Ph.D. or applied research jobs.'],
+    ),
+    degree: P(
+      ['M.Sc. via CUET-PG / IIT JAM', 'Specialize in your subject at top universities.'],
+      ['Ph.D. / JRF through CSIR-NET or GATE', 'The research and teaching career track.'],
+      ['Data science / analytics roles with certifications', 'Applied route for science graduates who want industry jobs.'],
+    ),
+  },
+};
+
+// Admin-edited pathways first, then built-in defaults, then the field's course list.
+function pathwaysFor(fieldName, doc, levelKey) {
+  const fromDb = doc && doc.pathways ? doc.pathways[levelKey] : null;
+  let list = (Array.isArray(fromDb) && fromDb.length) ? fromDb : ((DEFAULT_PATHWAYS[fieldName] || {})[levelKey] || []);
+  if (!list.length && doc && doc.courses && doc.courses.length) {
+    list = doc.courses.slice(0, 3).map((c) => ({ title: c, detail: 'Suggested course in this field.' }));
+  }
+  return list.map((p) => ({ title: p.title, detail: p.detail || '' }));
+}
+
+function buildNextStep(levelDoc, topField, secondField, topDoc, secondDoc, careers) {
+  const label = levelDoc.nextStepLabel || levelDoc.label;
+  const primary = topField ? pathwaysFor(topField, topDoc, levelDoc.key) : [];
+  const alternate = (secondField && secondField !== topField) ? pathwaysFor(secondField, secondDoc, levelDoc.key) : [];
+  const bestPath = primary[0] || null;
+  return {
+    level: levelDoc.key,
+    label,
+    topField,
+    headline: bestPath
+      ? 'Based on your answers, "' + bestPath.title + '" is the best next step (' + label + ').'
+      : 'Complete more of the assessment to get a clear recommendation.',
+    bestPath,
+    otherOptions: primary.slice(1),
+    alternateField: alternate.length ? secondField : '',
+    alternateOptions: alternate.slice(0, 2),
+    futureCareers: (careers || []).slice(0, 4),
+    growth: (topDoc && topDoc.growth) || '',
+    workStyle: (topDoc && topDoc.workStyle) || '',
+  };
+}
+
 async function seedDefaults() {
   try {
     const adminEmail = (process.env.ADMIN_EMAIL || 'admin@mapmycareer360.com').toLowerCase();
@@ -1189,6 +1651,23 @@ async function seedDefaults() {
       ]);
       console.log('[Seed] Default assessment question bank created');
     }
+    // ---- Education levels + pathways ----
+    if (await EducationLevel.countDocuments() === 0) {
+      await EducationLevel.insertMany(DEFAULT_LEVELS);
+      console.log('[Seed] Default education levels created');
+    }
+    // one-time migration from the earlier after10/after12 structure (no-op if not present)
+    await CareerField.collection.updateMany({ 'pathways.after10': { $exists: true } }, { $rename: { 'pathways.after10': 'pathways.10th' } });
+    await CareerField.collection.updateMany({ 'pathways.after12': { $exists: true } }, { $rename: { 'pathways.after12': 'pathways.12th' } });
+    // fill default pathways wherever a level is still empty (never overwrites admin edits)
+    for (const [name, lv] of Object.entries(DEFAULT_PATHWAYS)) {
+      for (const [lk, list] of Object.entries(lv)) {
+        await CareerField.collection.updateOne(
+          { name, ['pathways.' + lk + '.0']: { $exists: false } },
+          { $set: { ['pathways.' + lk]: list } }
+        );
+      }
+    }
   } catch (err) {
     console.error('[Seed] error:', err.message);
   }
@@ -1489,39 +1968,209 @@ app.post('/api/auth/login', validate({
   }
 });
 
+const RESET_CODE_TTL_MS = 10 * 60 * 1000;      // code valid for 10 minutes
+const RESET_CODE_MAX_ATTEMPTS = 5;             // wrong guesses before the code is burned
+const RESET_CODE_RESEND_GAP_MS = 30 * 1000;    // min gap between two code requests
+const RESET_SESSION_MS = 15 * 60 * 1000;       // time allowed to set the new password
+ 
+/* ---------- Email transport (nodemailer) ---------- */
+const MAIL_CONFIGURED = !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+ 
+const mailer = MAIL_CONFIGURED
+  ? nodemailer.createTransport({
+      host: process.env.SMTP_HOST,
+      port: Number(process.env.SMTP_PORT || 465),
+      secure: String(process.env.SMTP_SECURE || 'true') === 'true', // true for 465, false for 587
+      // Gmail shows app passwords as "abcd efgh ijkl mnop" - spaces must be removed
+      auth: { user: process.env.SMTP_USER, pass: String(process.env.SMTP_PASS).replace(/\s+/g, '') },
+      // fail fast instead of hanging the request when the port is blocked
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000,
+    })
+  : null;
+ 
+console.log('[Mail] configured:', MAIL_CONFIGURED, '| NODE_ENV:', NODE_ENV,
+  '| host:', process.env.SMTP_HOST || '-', '| port:', process.env.SMTP_PORT || '-', '| user:', process.env.SMTP_USER || '-');
+ 
+if (mailer) {
+  mailer.verify()
+    .then(() => console.log('[Mail] SMTP login OK ->', process.env.SMTP_USER))
+    .catch((err) => console.error('[Mail] SMTP connection/login FAILED:', err.code || '', err.message));
+} else {
+  console.warn('[Mail] SMTP_* values are missing in .env - NO emails can be sent.');
+}
+ 
+function resetEmailHtml(name, code) {
+  const first = String(name || 'there').split(' ')[0];
+  return `
+  <div style="background:#e7ecf3;padding:32px 16px;font-family:Arial,Helvetica,sans-serif;">
+    <div style="max-width:440px;margin:0 auto;background:#ffffff;border-radius:20px;padding:32px 28px;text-align:center;">
+      <h2 style="margin:0 0 6px;color:#1f2a3c;font-size:22px;">MapMyCareer360</h2>
+      <p style="margin:0 0 22px;color:#6b7a90;font-size:14px;">Password reset verification</p>
+      <p style="margin:0 0 14px;color:#1f2a3c;font-size:15px;">Hi ${first}, use this code to reset your password:</p>
+      <div style="display:inline-block;padding:14px 24px;border-radius:14px;background:#eef3fb;color:#1e6fe0;
+                  font-size:32px;font-weight:700;letter-spacing:10px;">${code}</div>
+      <p style="margin:22px 0 0;color:#6b7a90;font-size:13px;line-height:1.5;">
+        This code expires in 10 minutes. If you didn't request a password reset, you can safely ignore this email.
+      </p>
+    </div>
+  </div>`;
+}
+ 
+// Sends the code. Throws if the mail provider rejects it.
+async function sendResetCode(student, code) {
+  if (!mailer) {
+    console.log(`[Reset code - SMTP not configured] ${student.email} -> ${code}`);
+    return;
+  }
+  const info = await mailer.sendMail({
+    from: process.env.MAIL_FROM || process.env.SMTP_USER,
+    to: student.email,
+    subject: `${code} is your MapMyCareer360 verification code`,
+    text: `Hi ${student.fullName || ''}, your MapMyCareer360 verification code is ${code}. It expires in 10 minutes. If you didn't request this, ignore this email.`,
+    html: resetEmailHtml(student.fullName, code),
+  });
+  console.log('[Mail] sent ->', student.email, '| accepted:', info.accepted, '| rejected:', info.rejected, '| id:', info.messageId);
+  if (info.rejected && info.rejected.length) {
+    throw new Error('Mail server rejected: ' + info.rejected.join(', '));
+  }
+}
+ 
+/* ---------- Code helpers ---------- */
+function generateResetCode() {
+  return String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+}
+function hashResetCode(email, code) {
+  return crypto.createHmac('sha256', JWT_SECRET).update(`${email}:${code}`).digest('hex');
+}
+function clearResetCode(student) {
+  student.resetCodeHash = undefined;
+  student.resetCodeExpiry = undefined;
+  student.resetCodeAttempts = 0;
+}
+ 
+/* ---------- Step 1: request a code (emails it) ---------- */
 app.post('/api/auth/forgot-password', async (req, res) => {
   try {
-    const { email } = req.body;
-    const student = await Student.findOne({ email: (email || '').toLowerCase() });
-    if (!student) return res.json({ success: true, message: 'If that email exists, a reset link has been generated' });
-    const resetToken = jwt.sign({ id: student._id }, JWT_SECRET, { expiresIn: '1h' });
-    student.resetToken = resetToken;
-    student.resetTokenExpiry = new Date(Date.now() + 60 * 60 * 1000);
+    const email = String(req.body.email || '').trim().toLowerCase();
+    console.log('[Reset] forgot-password hit for:', JSON.stringify(email));   // <-- add
+    const generic = { success: true, message: 'If that email is registered, a 6-digit verification code has been sent.' };
+
+    const student = await Student.findOne({ email });
+    if (!student) {
+      console.warn(`[Reset] No student account found for "${email}" - no email sent.`);
+      // dev only: tell the browser what really happened
+      return res.json(NODE_ENV !== 'production' ? { ...generic, devNote: 'No account with this email' } : generic);  // <-- change
+    }
+ 
+    if (!mailer && NODE_ENV === 'production') {
+      console.error('[Reset] SMTP is not configured on this server - cannot send the code.');
+      return res.status(500).json({ success: false, message: 'Email service is not set up on the server yet. Please contact support.' });
+    }
+ 
+    if (student.resetCodeSentAt && Date.now() - student.resetCodeSentAt.getTime() < RESET_CODE_RESEND_GAP_MS) {
+      return res.status(429).json({ success: false, message: 'Please wait a few seconds before requesting another code.' });
+    }
+ 
+    const code = generateResetCode();
+    student.resetCodeHash = hashResetCode(email, code);
+    student.resetCodeExpiry = new Date(Date.now() + RESET_CODE_TTL_MS);
+    student.resetCodeAttempts = 0;
+    student.resetCodeSentAt = new Date();
+    student.resetToken = undefined;
+    student.resetTokenExpiry = undefined;
     await student.save();
-    // NOTE: wire this up to an email/SMS provider in production
-    res.json({ success: true, message: 'Reset link generated', resetToken });
+ 
+    try {
+      await sendResetCode(student, code);
+    } catch (mailErr) {
+      console.error('[Mail] could not send reset code:', mailErr.code || '', mailErr.message, mailErr.response || '');
+      // let the student retry immediately instead of waiting out the resend gap
+      student.resetCodeSentAt = undefined;
+      await student.save();
+      return res.status(500).json({ success: false, message: 'We could not send the email right now. Please try again in a moment.' });
+    }
+ 
+    // Dev convenience: show the code on screen ONLY when not in production AND email isn't configured.
+    const showDevCode = NODE_ENV !== 'production' && !MAIL_CONFIGURED;
+    res.json(showDevCode ? { ...generic, devCode: code } : generic);
+  } catch (err) {
+    console.error('[Reset] forgot-password crashed:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+ 
+/* ---------- Step 2: check the code, hand back a short-lived reset token ---------- */
+app.post('/api/auth/verify-reset-code', async (req, res) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const code = String(req.body.code || '').trim();
+    const fail = (message) => res.status(400).json({ success: false, message });
+ 
+    if (!/^\d{6}$/.test(code)) return fail('Enter the 6-digit code.');
+ 
+    const student = await Student.findOne({ email });
+    if (!student || !student.resetCodeHash || !student.resetCodeExpiry || student.resetCodeExpiry < new Date()) {
+      return fail('This code is invalid or has expired. Request a new one.');
+    }
+    if (student.resetCodeAttempts >= RESET_CODE_MAX_ATTEMPTS) {
+      clearResetCode(student);
+      await student.save();
+      return fail('Too many incorrect attempts. Request a new code.');
+    }
+ 
+    const given = Buffer.from(hashResetCode(email, code));
+    const stored = Buffer.from(student.resetCodeHash);
+    const match = given.length === stored.length && crypto.timingSafeEqual(given, stored);
+ 
+    if (!match) {
+      student.resetCodeAttempts += 1;
+      const left = RESET_CODE_MAX_ATTEMPTS - student.resetCodeAttempts;
+      if (left <= 0) clearResetCode(student);
+      await student.save();
+      return fail(left > 0
+        ? `Incorrect code. ${left} attempt${left === 1 ? '' : 's'} left.`
+        : 'Too many incorrect attempts. Request a new code.');
+    }
+ 
+    const resetToken = jwt.sign({ id: student._id, purpose: 'password-reset' }, JWT_SECRET, { expiresIn: '15m' });
+    student.resetToken = resetToken;
+    student.resetTokenExpiry = new Date(Date.now() + RESET_SESSION_MS);
+    clearResetCode(student); // a code can only be used once
+    await student.save();
+ 
+    res.json({ success: true, resetToken });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
 });
-
+ 
+/* ---------- Step 3: set the new password (same URL and body as before) ---------- */
 app.post('/api/auth/reset-password', async (req, res) => {
   try {
     const { resetToken, newPassword } = req.body;
+    if (!newPassword || String(newPassword).length < 6) {
+      return res.status(400).json({ success: false, message: 'Password must be at least 6 characters.' });
+    }
     const decoded = jwt.verify(resetToken, JWT_SECRET);
+    if (decoded.purpose !== 'password-reset') throw new Error('wrong token type');
+ 
     const student = await Student.findOne({ _id: decoded.id, resetToken });
     if (!student || student.resetTokenExpiry < new Date()) {
-      return res.status(400).json({ success: false, message: 'Reset link is invalid or expired' });
+      return res.status(400).json({ success: false, message: 'Your reset session expired. Please request a new code.' });
     }
     student.password = await bcrypt.hash(newPassword, 10);
     student.resetToken = undefined;
     student.resetTokenExpiry = undefined;
+    clearResetCode(student);
     await student.save();
     res.json({ success: true, message: 'Password updated successfully' });
   } catch (err) {
-    res.status(400).json({ success: false, message: 'Reset link is invalid or expired' });
+    res.status(400).json({ success: false, message: 'Your reset session expired. Please request a new code.' });
   }
 });
+ 
 
 app.get('/api/students/me', authRequired, async (req, res) => {
   if (req.user.role !== 'student') return res.status(403).json({ success: false, message: 'Students only' });
@@ -1614,6 +2263,10 @@ function sanitizeStudent(s) {
   delete obj.password;
   delete obj.resetToken;
   delete obj.resetTokenExpiry;
+  delete obj.resetCodeHash;
+  delete obj.resetCodeExpiry;
+  delete obj.resetCodeAttempts;
+  delete obj.resetCodeSentAt;
   if (obj.kyc) {
     const d = obj.kyc.documents || {};
     // the student only needs to know which documents are on file
@@ -1924,6 +2577,48 @@ app.get('/api/career-values', cached('career-values', async (req, res) => {
 }));
 
 // Start assessment: checks if student has an active subscription (free access) or must pay first
+/* ---- Education levels (public list for the assessment start screen) ---- */
+app.get('/api/education-levels', cached('education-levels', async (req, res) => {
+  const levels = await EducationLevel.find({ isActive: true }).sort({ order: 1, createdAt: 1 }).lean();
+  res.set('Cache-Control', 'public, max-age=60');
+  res.json({ success: true, levels });
+}));
+
+/* ---- Admin: manage education levels ---- */
+app.get('/api/admin/education-levels', adminOnly, async (req, res) => {
+  const levels = await EducationLevel.find().sort({ order: 1, createdAt: 1 }).lean();
+  res.json({ success: true, levels });
+});
+app.post('/api/admin/education-levels', adminOnly, async (req, res) => {
+  try {
+    const key = String(req.body.key || '').trim().toLowerCase();
+    if (!LEVEL_KEY_RE.test(key)) return res.status(400).json({ success: false, message: 'Key can only use lowercase letters, numbers and hyphens (e.g. 11th, degree, diploma).' });
+    const level = await EducationLevel.create({
+      key, label: req.body.label, subtitle: req.body.subtitle || '',
+      nextStepLabel: req.body.nextStepLabel || '', order: Number(req.body.order) || 0,
+      isActive: req.body.isActive !== false,
+    });
+    cacheInvalidate('education-levels');
+    res.status(201).json({ success: true, level });
+  } catch (err) {
+    const dup = err.code === 11000;
+    res.status(dup ? 409 : 400).json({ success: false, message: dup ? 'A level with this key already exists' : err.message });
+  }
+});
+app.put('/api/admin/education-levels/:id', adminOnly, async (req, res) => {
+  const updates = { ...req.body };
+  delete updates.key; // key is permanent - pathways are stored against it
+  if (updates.order !== undefined) updates.order = Number(updates.order) || 0;
+  const level = await EducationLevel.findByIdAndUpdate(req.params.id, updates, { new: true, runValidators: true });
+  cacheInvalidate('education-levels');
+  res.json({ success: true, level });
+});
+app.delete('/api/admin/education-levels/:id', adminOnly, async (req, res) => {
+  await EducationLevel.findByIdAndDelete(req.params.id);
+  cacheInvalidate('education-levels');
+  res.json({ success: true, message: 'Education level deleted' });
+});
+
 app.get('/api/assessment/access', authRequired, async (req, res) => {
   if (req.user.role !== 'student') return res.status(403).json({ success: false, message: 'Students only' });
   const activeSub = await Subscription.findOne({ student: req.user.id, status: 'active', endDate: { $gte: new Date() } });
@@ -1975,7 +2670,12 @@ function archetypeFor(topField, secondField) {
 app.post('/api/assessment/submit', authRequired, async (req, res) => {
   try {
     if (req.user.role !== 'student') return res.status(403).json({ success: false, message: 'Students only' });
-    const { studentInfo, academicProfile, careerValues, answers, paymentId, isFreeViaSubscription } = req.body;
+    const { studentInfo, academicProfile, careerValues, answers, paymentId, isFreeViaSubscription, educationLevel } = req.body;
+
+    const levelDoc = await EducationLevel.findOne({ key: String(educationLevel || ''), isActive: true }).lean();
+    if (!levelDoc) {
+      return res.status(400).json({ success: false, message: 'Please select your current class before starting.' });
+    }
     // answers: [{ questionId, selectedOptionIndex }] across all 4 sections combined
 
     if (!isFreeViaSubscription) {
@@ -2048,6 +2748,8 @@ app.post('/api/assessment/submit', authRequired, async (req, res) => {
       growth: topDoc?.growth || '',
       strengths,
       growthAreas,
+      educationLevel: levelDoc.key,
+      nextStep: buildNextStep(levelDoc, topField, secondField, topDoc, secondDoc, top10Careers),
     };
 
     const created = await AssessmentResult.create({
@@ -2057,6 +2759,7 @@ app.post('/api/assessment/submit', authRequired, async (req, res) => {
       careerValues: careerValues || [],
       scores,
       result,
+      educationLevel: levelDoc.key,
       recommendedStreams,
       isFreeViaSubscription: !!isFreeViaSubscription,
       paymentId: paymentId || undefined,
@@ -2525,7 +3228,7 @@ app.get('/api/referrals/my', authRequired, async (req, res) => {
   if (req.user.role !== 'student') return res.status(403).json({ success: false, message: 'Students only' });
   const student = await Student.findById(req.user.id);
   const referrals = await Referral.find({ referringStudent: req.user.id }).sort({ createdAt: -1 });
-  res.json({ success: true, referralCode: student.referralCode, referrals });
+  res.json({ success: true, referralCode: student.referralCode, referrals, agreementAccepted: hasAcceptedCurrentTerms(student) });
 });
 
 app.post('/api/referrals/track', async (req, res) => {
@@ -2641,7 +3344,7 @@ app.get('/api/admin/students', adminOnly, async (req, res) => {
   }
   const [students, total] = await Promise.all([
     Student.find(filter)
-      .select('-password -resetToken -resetTokenExpiry')
+      .select('-password -resetToken -resetTokenExpiry -resetCodeHash -resetCodeExpiry -resetCodeAttempts -resetCodeSentAt')
       .sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
     Student.countDocuments(filter),
   ]);
@@ -3270,6 +3973,368 @@ app.delete('/api/admin/colleges/:id', adminOnly, async (req, res) => {
   res.json({ success: true, message: 'College deleted' });
 });
 
+/* ============================================================================
+ *  COLLEGES - BULK UPLOAD VIA EXCEL + DOWNLOADABLE TEMPLATE
+ *  PASTE THIS BLOCK into server.js, directly AFTER the
+ *  `app.delete('/api/admin/colleges/:id', ...)` route
+ *  (i.e. just before the "/* ---- Manage Courses ---- *\/" section).
+ *
+ *  No new npm packages needed: `xlsx`, `multer`, `mongoose` and the helpers
+ *  parseExcelRows / toList / cacheInvalidate already exist in server.js.
+ * ==========================================================================*/
+
+// Column order of the Excel template. `key` is the header text the admin sees.
+// (parseExcelRows lower-cases headers and strips spaces, so "TuitionAnnual"
+//  is read back as row.tuitionannual.)
+const COLLEGE_TEMPLATE_COLUMNS = [
+  { key: 'Name',                 required: true,  note: 'Full college name. Used to detect duplicates (case-insensitive).', sample: ['R V College of Engineering', 'Example Institute of Management'] },
+  { key: 'Code',                 required: false, note: 'Short code, e.g. RVCE', sample: ['RVCE', 'EIM'] },
+  { key: 'Location',             required: true,  note: 'City, e.g. Bengaluru', sample: ['Bengaluru', 'Bengaluru'] },
+  { key: 'State',                required: false, note: 'State name', sample: ['Karnataka', 'Karnataka'] },
+  { key: 'Type',                 required: false, note: 'One of: Government, Government-Aided, Private, Deemed, Autonomous (default Private)', sample: ['Autonomous', 'Private'] },
+  { key: 'Area',                 required: false, note: 'Bangalore zone: North, South, East, West or Central (leave blank if outside Bangalore)', sample: ['South', 'North'] },
+  { key: 'CourseTypes',          required: false, note: 'Comma separated: Full Time, Part Time, Online (default Full Time)', sample: ['Full Time', 'Full Time, Part Time'] },
+  { key: 'EstablishedYear',      required: false, note: 'Number, e.g. 1963', sample: [1963, 2005] },
+  { key: 'AffiliatedUniversity', required: false, note: 'University name', sample: ['VTU', 'Bangalore University'] },
+  { key: 'Ranking',              required: false, note: 'Number (1 = best)', sample: [5, 40] },
+  { key: 'Rating',               required: false, note: 'Number from 0 to 5', sample: [4.5, 4.1] },
+  { key: 'Featured',             required: false, note: 'Yes / No - show as Top Pick', sample: ['Yes', 'No'] },
+  { key: 'Description',          required: false, note: 'One-line summary shown on cards', sample: ['Top engineering college in Bengaluru', 'Well known management institute'] },
+  { key: 'About',                required: false, note: 'Full description', sample: ['Long description of the college...', 'Long description of the college...'] },
+  { key: 'Accreditations',       required: false, note: 'Comma separated', sample: ['NAAC A+, NBA, AICTE Approved', 'NAAC A, AICTE Approved'] },
+  { key: 'Specializations',      required: false, note: 'Comma separated', sample: ['Computer Science, Electronics', 'Marketing, Finance, HR'] },
+  { key: 'Programs',             required: false, note: 'Comma separated. Must match the program labels used in Manage Colleges (e.g. B.E., MBA, PGDM)', sample: ['B.E., M.Tech', 'MBA, PGDM'] },
+  { key: 'Facilities',           required: false, note: 'Comma separated', sample: ['Library, Labs, Sports Complex, Wi-Fi Campus', 'Library, Wi-Fi Campus'] },
+  { key: 'TuitionAnnual',        required: false, note: 'Rupees per year (number)', sample: [200000, 150000] },
+  { key: 'TotalCourseFee',       required: false, note: 'Rupees for the full course (number)', sample: [800000, 300000] },
+  { key: 'ApplicationFee',       required: false, note: 'Rupees (number)', sample: [1000, 500] },
+  { key: 'HighestPackage',       required: false, note: 'LPA (number)', sample: [45, 18] },
+  { key: 'AveragePackage',       required: false, note: 'LPA (number)', sample: [10, 7] },
+  { key: 'PlacementPercentage',  required: false, note: '0 to 100', sample: [92, 80] },
+  { key: 'TopRecruiters',        required: false, note: 'Comma separated', sample: ['TCS, Infosys, Amazon', 'Deloitte, KPMG'] },
+  { key: 'HostelAvailable',      required: false, note: 'Yes / No', sample: ['Yes', 'No'] },
+  { key: 'TwoShareAvailable',    required: false, note: 'Yes / No', sample: ['Yes', 'No'] },
+  { key: 'TwoShareFees',         required: false, note: 'Rupees per year (number)', sample: [120000, ''] },
+  { key: 'ThreeShareAvailable',  required: false, note: 'Yes / No', sample: ['Yes', 'No'] },
+  { key: 'ThreeShareFees',       required: false, note: 'Rupees per year (number)', sample: [100000, ''] },
+  { key: 'FourShareAvailable',   required: false, note: 'Yes / No', sample: ['No', 'No'] },
+  { key: 'FourShareFees',        required: false, note: 'Rupees per year (number)', sample: ['', ''] },
+  { key: 'Phone',                required: false, note: 'Contact phone', sample: ['080-12345678', '080-87654321'] },
+  { key: 'Email',                required: false, note: 'Contact email', sample: ['info@example.edu', 'admissions@example.edu'] },
+  { key: 'Website',              required: false, note: 'https://...', sample: ['https://www.example.edu', 'https://www.example.org'] },
+  { key: 'BrochureUrl',          required: false, note: 'https://... or /uploads/...', sample: ['', ''] },
+  { key: 'LogoFile',             required: false, note: 'Logo: an image file name you upload together with this Excel (e.g. rvce-logo.png) OR a full https:// link', sample: ['rvce-logo.png', ''] },
+  { key: 'ImageFile',            required: false, note: 'Cover/banner photo: image file name (e.g. rvce-cover.jpg) OR a full https:// link', sample: ['rvce-cover.jpg', ''] },
+  { key: 'GalleryFiles',         required: false, note: 'Gallery photos: comma separated image file names or https:// links. New photos are ADDED to the existing gallery', sample: ['rvce-1.jpg, rvce-2.jpg, rvce-3.jpg', ''] },
+];
+
+const COLLEGE_TYPES = ['Government', 'Government-Aided', 'Private', 'Deemed', 'Autonomous'];
+const COLLEGE_AREAS = ['North', 'South', 'East', 'West', 'Central'];
+const COLLEGE_COURSE_TYPES = ['Full Time', 'Part Time', 'Online'];
+
+// ---- Download the template (.xlsx) ----
+app.get('/api/admin/colleges/bulk/template', adminOnly, (req, res) => {
+  try {
+    const headers = COLLEGE_TEMPLATE_COLUMNS.map((c) => c.key);
+    const aoa = [
+      headers,
+      COLLEGE_TEMPLATE_COLUMNS.map((c) => c.sample[0]),
+      COLLEGE_TEMPLATE_COLUMNS.map((c) => c.sample[1]),
+    ];
+    // IMPORTANT: the data sheet must be FIRST - the importer reads the first sheet only.
+    const dataSheet = XLSX.utils.aoa_to_sheet(aoa);
+    dataSheet['!cols'] = headers.map((h) => ({ wch: Math.max(14, h.length + 4) }));
+
+    const helpRows = [
+      ['Column', 'Required?', 'What to enter'],
+      ...COLLEGE_TEMPLATE_COLUMNS.map((c) => [c.key, c.required ? 'YES' : 'No', c.note]),
+      [],
+      ['HOW TO USE'],
+      ['1. Fill the "Colleges" sheet - delete the two sample rows first (they are only examples).'],
+      ['2. Keep the header row exactly as it is. Only Name and Location are mandatory.'],
+      ['3. Lists (Accreditations, Programs, etc.) are comma separated inside one cell.'],
+      ['4. Yes/No columns accept: Yes, No, Y, N, True, False, 1, 0.'],
+      ['5. If a college with the same Name already exists it is UPDATED (only the cells you filled in change; blank cells never erase existing data) - or skipped, depending on the option you choose when uploading.'],
+      ['6. IMAGES: in the upload window select all the image files at the same time as the Excel file, and type each file name in LogoFile / ImageFile / GalleryFiles (names must match exactly, e.g. rvce-logo.png). You may also paste a full https:// image link instead of a file name.'],
+      ['7. Images: JPG, PNG, WEBP or GIF, max 5 MB each, up to 200 images per upload. Excel: max 20,000 rows and 5 MB.'],
+    ];
+    const helpSheet = XLSX.utils.aoa_to_sheet(helpRows);
+    helpSheet['!cols'] = [{ wch: 24 }, { wch: 12 }, { wch: 110 }];
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, dataSheet, 'Colleges');
+    XLSX.utils.book_append_sheet(wb, helpSheet, 'Instructions');
+    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="colleges-bulk-upload-template.xlsx"');
+    res.send(buf);
+  } catch (err) {
+    console.error('[College template]', err);
+    res.status(500).json({ success: false, message: 'Could not generate template: ' + err.message });
+  }
+});
+
+// ---- helpers for the importer ----
+const cellText = (v) => (v === undefined || v === null ? '' : String(v).trim());
+const hasValue = (v) => cellText(v) !== '';
+
+function cellBool(v) {
+  const s = cellText(v).toLowerCase();
+  if (['yes', 'y', 'true', '1'].includes(s)) return true;
+  if (['no', 'n', 'false', '0'].includes(s)) return false;
+  return null; // unrecognised
+}
+function pickEnum(v, allowed) {
+  const s = cellText(v).toLowerCase();
+  return allowed.find((a) => a.toLowerCase() === s) || null;
+}
+
+// Converts one normalized Excel row into a flat { 'dot.path': value } $set object.
+// Only cells that actually contain something are included, so blank cells never wipe existing data.
+// Returns { set, error }.
+function buildCollegeSetFromRow(r, ctx = {}) {
+  const set = {};
+  const gallery = [];
+  const warnings = [];
+  const num = (v, label) => {
+    const n = Number(cellText(v).replace(/,/g, ''));
+    if (!Number.isFinite(n)) throw new Error(`${label} must be a number`);
+    return n;
+  };
+  try {
+    set.name = cellText(r.name);
+    if (hasValue(r.code)) set.code = cellText(r.code);
+    if (hasValue(r.location)) set.location = cellText(r.location);
+    if (hasValue(r.state)) set.state = cellText(r.state);
+
+    if (hasValue(r.type)) {
+      const t = pickEnum(r.type, COLLEGE_TYPES);
+      if (!t) throw new Error(`Type must be one of: ${COLLEGE_TYPES.join(', ')}`);
+      set.type = t;
+    }
+    if (hasValue(r.area)) {
+      const a = pickEnum(cellText(r.area).replace(/\s*bangalore\s*$/i, ''), COLLEGE_AREAS);
+      if (!a) throw new Error(`Area must be one of: ${COLLEGE_AREAS.join(', ')}`);
+      set.area = a;
+    }
+    if (hasValue(r.coursetypes)) {
+      const list = toList(cellText(r.coursetypes)).map((x) => pickEnum(x, COLLEGE_COURSE_TYPES));
+      if (!list.length || list.some((x) => !x)) throw new Error(`CourseTypes must be from: ${COLLEGE_COURSE_TYPES.join(', ')}`);
+      set.courseTypes = [...new Set(list)];
+    }
+    if (hasValue(r.establishedyear)) set.establishedYear = num(r.establishedyear, 'EstablishedYear');
+    if (hasValue(r.affiliateduniversity)) set.affiliatedUniversity = cellText(r.affiliateduniversity);
+    if (hasValue(r.ranking)) set.ranking = num(r.ranking, 'Ranking');
+    if (hasValue(r.rating)) {
+      const n = num(r.rating, 'Rating');
+      if (n < 0 || n > 5) throw new Error('Rating must be between 0 and 5');
+      set.rating = n;
+    }
+    if (hasValue(r.featured)) {
+      const b = cellBool(r.featured);
+      if (b === null) throw new Error('Featured must be Yes or No');
+      set.featured = b;
+    }
+    if (hasValue(r.description)) set.description = cellText(r.description);
+    if (hasValue(r.about)) set.about = cellText(r.about);
+    if (hasValue(r.accreditations)) set.accreditations = toList(cellText(r.accreditations));
+    if (hasValue(r.specializations)) set.specializations = toList(cellText(r.specializations));
+    if (hasValue(r.programs)) set.programs = toList(cellText(r.programs));
+    if (hasValue(r.facilities)) set.facilities = toList(cellText(r.facilities));
+
+    if (hasValue(r.tuitionannual)) set['fees.tuitionAnnual'] = num(r.tuitionannual, 'TuitionAnnual');
+    if (hasValue(r.totalcoursefee)) set['fees.totalCourse'] = num(r.totalcoursefee, 'TotalCourseFee');
+    if (hasValue(r.applicationfee)) set['fees.applicationFee'] = num(r.applicationfee, 'ApplicationFee');
+
+    if (hasValue(r.highestpackage)) set['placements.highestPackage'] = num(r.highestpackage, 'HighestPackage');
+    if (hasValue(r.averagepackage)) set['placements.averagePackage'] = num(r.averagepackage, 'AveragePackage');
+    if (hasValue(r.placementpercentage)) {
+      const n = num(r.placementpercentage, 'PlacementPercentage');
+      if (n < 0 || n > 100) throw new Error('PlacementPercentage must be between 0 and 100');
+      set['placements.placementPercentage'] = n;
+    }
+    if (hasValue(r.toprecruiters)) set['placements.topRecruiters'] = toList(cellText(r.toprecruiters));
+
+    const hostelFlag = (cell, path, label) => {
+      if (!hasValue(cell)) return;
+      const b = cellBool(cell);
+      if (b === null) throw new Error(`${label} must be Yes or No`);
+      set[path] = b;
+    };
+    hostelFlag(r.hostelavailable, 'hostel.available', 'HostelAvailable');
+    hostelFlag(r.twoshareavailable, 'hostel.twoShare.available', 'TwoShareAvailable');
+    hostelFlag(r.threeshareavailable, 'hostel.threeShare.available', 'ThreeShareAvailable');
+    hostelFlag(r.fourshareavailable, 'hostel.fourShare.available', 'FourShareAvailable');
+    if (hasValue(r.twosharefees)) set['hostel.twoShare.feesPerYear'] = num(r.twosharefees, 'TwoShareFees');
+    if (hasValue(r.threesharefees)) set['hostel.threeShare.feesPerYear'] = num(r.threesharefees, 'ThreeShareFees');
+    if (hasValue(r.foursharefees)) set['hostel.fourShare.feesPerYear'] = num(r.foursharefees, 'FourShareFees');
+    // If any share type is ticked but HostelAvailable was left blank, hostel is obviously available
+    if (set['hostel.available'] === undefined &&
+        (set['hostel.twoShare.available'] || set['hostel.threeShare.available'] || set['hostel.fourShare.available'])) {
+      set['hostel.available'] = true;
+    }
+
+    if (hasValue(r.phone)) set['contact.phone'] = cellText(r.phone);
+    if (hasValue(r.email)) {
+      if (!/^\S+@\S+\.\S+$/.test(cellText(r.email))) throw new Error('Email is not valid');
+      set['contact.email'] = cellText(r.email);
+    }
+    if (hasValue(r.website)) set['contact.website'] = cellText(r.website);
+    if (hasValue(r.brochureurl)) set.brochureUrl = cellText(r.brochureurl);
+
+    // ---- images: uploaded file names or direct links ----
+    const resolve = ctx.resolveImage || (() => null);
+    const one = (cell, label) => {
+      const ref = cellText(cell);
+      const url = resolve(ref);
+      if (url) return url;
+      warnings.push(`${label} "${ref}" was not found among the uploaded images`);
+      return null;
+    };
+    if (hasValue(r.logofile)) { const u = one(r.logofile, 'LogoFile'); if (u) set.logo = u; }
+    if (hasValue(r.imagefile)) { const u = one(r.imagefile, 'ImageFile'); if (u) set.image = u; }
+    if (hasValue(r.galleryfiles)) {
+      toList(cellText(r.galleryfiles)).forEach((ref) => { const u = one(ref, 'GalleryFiles'); if (u) gallery.push(u); });
+    }
+  } catch (e) {
+    return { set: null, gallery: [], warnings: [], error: e.message };
+  }
+  return { set, gallery, warnings, error: null };
+}
+
+// ---- Upload the filled template (+ optional image files) ----
+// multipart: "file" = the Excel, "images" = any number of image files (matched by file name
+// against the LogoFile / ImageFile / GalleryFiles columns), "duplicates" = 'update' | 'skip'
+const bulkCollegeUpload = upload.fields([
+  { name: 'file', maxCount: 1 },
+  { name: 'images', maxCount: 200 },
+]);
+const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
+
+app.post('/api/admin/colleges/bulk-upload', adminOnly, (req, res, next) => {
+  bulkCollegeUpload(req, res, (err) => {
+    if (!err) return next();
+    const message = err.code === 'LIMIT_FILE_SIZE' ? 'Each file must be 5 MB or smaller'
+      : err.code === 'LIMIT_UNEXPECTED_FILE' ? 'Too many files (max 200 images)' : err.message;
+    res.status(400).json({ success: false, message });
+  });
+}, async (req, res) => {
+  const excel = req.files?.file?.[0];
+  const imageFiles = req.files?.images || [];
+  const removeAllImages = () => imageFiles.forEach((f) => fs.unlink(f.path, () => {}));
+  try {
+    if (!excel) { removeAllImages(); return res.status(400).json({ success: false, message: 'Excel file is required (field name: file)' }); }
+    const ext = path.extname(excel.originalname || '').toLowerCase();
+    if (!['.xlsx', '.xls', '.csv'].includes(ext)) {
+      fs.unlink(excel.path, () => {}); removeAllImages();
+      return res.status(400).json({ success: false, message: 'Please upload an .xlsx, .xls or .csv file' });
+    }
+    const duplicates = req.body.duplicates === 'skip' ? 'skip' : 'update';
+
+    // Keep only real images; index them by original file name (with and without extension)
+    const imageByName = new Map();
+    const usedStored = new Set();
+    imageFiles.forEach((f) => {
+      const e = path.extname(f.originalname || '').toLowerCase();
+      if (!IMAGE_EXTS.includes(e)) { fs.unlink(f.path, () => {}); return; }
+      const base = path.basename(f.originalname).toLowerCase();
+      imageByName.set(base, f);
+      const noExt = base.slice(0, base.length - e.length);
+      if (!imageByName.has(noExt)) imageByName.set(noExt, f);
+    });
+    const resolveImage = (ref) => {
+      const v = String(ref || '').trim();
+      if (!v) return null;
+      if (/^https?:\/\//i.test(v) || v.startsWith('/')) return v; // direct link / existing path
+      const f = imageByName.get(path.basename(v).toLowerCase());
+      if (!f) return null;
+      usedStored.add(f.filename);
+      return '/uploads/' + f.filename;
+    };
+
+    const rows = parseExcelRows(excel.path); // also deletes the temp Excel file
+    if (!rows.length) { removeAllImages(); return res.status(400).json({ success: false, message: 'The sheet has no data rows' }); }
+
+    const existing = await College.find().select('_id name').lean();
+    const byName = new Map(existing.map((c) => [String(c.name).trim().toLowerCase(), c._id]));
+
+    const ops = [];
+    const errors = [];
+    const warnings = [];
+    const seenInFile = new Set();
+    let created = 0;
+    let updated = 0;
+    let skipped = 0;
+
+    rows.forEach((r, i) => {
+      const line = i + 2;
+      if (Object.values(r).every((v) => !hasValue(v))) return;
+
+      const name = cellText(r.name);
+      if (!name) { errors.push(`Row ${line}: Name is required`); return; }
+      const key = name.toLowerCase();
+      if (seenInFile.has(key)) { errors.push(`Row ${line}: "${name}" appears more than once in this file - skipped`); return; }
+      seenInFile.add(key);
+
+      const existingId = byName.get(key);
+      if (existingId && duplicates === 'skip') { skipped += 1; return; }
+      if (!existingId && !hasValue(r.location)) { errors.push(`Row ${line} (${name}): Location is required for a new college`); return; }
+
+      // resolveImage marks files as used even if the row later fails - fine, they get cleaned if unused
+      const { set, gallery, warnings: rowWarnings, error } = buildCollegeSetFromRow(r, { resolveImage });
+      if (error) { errors.push(`Row ${line} (${name}): ${error}`); return; }
+      rowWarnings.forEach((w) => warnings.push(`Row ${line} (${name}): ${w}`));
+
+      const update = { $set: set };
+      if (gallery.length) update.$push = { gallery: { $each: gallery } };
+
+      if (existingId) {
+        delete set.name;
+        ops.push({ updateOne: { filter: { _id: existingId }, update } });
+        updated += 1;
+      } else {
+        if (set.courseTypes === undefined) set.courseTypes = ['Full Time'];
+        ops.push({ updateOne: { filter: { _id: new mongoose.Types.ObjectId() }, update, upsert: true } });
+        created += 1;
+      }
+    });
+
+    if (ops.length) {
+      try {
+        await College.bulkWrite(ops, { ordered: false });
+      } catch (err) {
+        console.error('[College bulk upload] bulkWrite error', err.message);
+        removeAllImages();
+        return res.status(500).json({ success: false, message: 'Database error while saving: ' + err.message });
+      }
+      cacheInvalidate('colleges');
+      cacheInvalidate('college-filters');
+    }
+
+    // delete uploaded images that no row referenced, and report them
+    const unusedImages = [];
+    new Set([...imageByName.values()]).forEach((f) => {
+      if (!usedStored.has(f.filename)) { unusedImages.push(f.originalname); fs.unlink(f.path, () => {}); }
+    });
+
+    res.status(201).json({
+      success: true,
+      total: rows.length, created, updated, skipped,
+      failed: errors.length,
+      errors: errors.slice(0, 50),
+      warnings: warnings.slice(0, 50),
+      imagesUploaded: usedStored.size,
+      unusedImages: unusedImages.slice(0, 50),
+      message: `${created} added, ${updated} updated, ${skipped} skipped, ${errors.length} with errors.`,
+    });
+  } catch (err) {
+    console.error('[College bulk upload]', err);
+    removeAllImages();
+    res.status(400).json({ success: false, message: 'Could not process file: ' + err.message });
+  }
+});
+
 /* ---- Manage Courses ---- */
 app.post('/api/admin/courses', adminOnly, async (req, res) => {
   const course = await Course.create(req.body);
@@ -3537,6 +4602,778 @@ app.delete('/api/admin/reviews/:id', adminOnly, async (req, res) => {
  
 
 
+
+/* ============================================================================
+ *  REFERRAL NETWORK - STUDENT SIDE  (levels, wallet, trips, bank, video)
+ * ==========================================================================*/
+/* ---------------- Affiliate Program Terms & Conditions agreement ---------------- */
+// Client-supplied wording. If the text changes, bump the version: students must then accept again.
+const REFERRAL_TERMS_VERSION = '2.0';
+const REFERRAL_TERMS = {
+  "title": "MAP MY CAREER 360",
+  "subtitle": "Affiliate Program – Terms & Conditions",
+  "intro": "By registering for the Map My Career 360 Affiliate Program, you acknowledge that you have read, understood and agreed to the following terms and conditions.",
+  "sections": [
+    {
+      "title": "About the Affiliate Program",
+      "blocks": [
+        {
+          "p": "The Map My Career 360 Affiliate Program allows individuals to refer prospective students who may be interested in educational guidance, career counselling and admission-related services offered by the company."
+        },
+        {
+          "p": "Affiliates may earn referral incentives for eligible and successfully completed admissions, subject to the terms of the program."
+        }
+      ]
+    },
+    {
+      "title": "Eligibility",
+      "blocks": [
+        {
+          "ul": [
+            "Affiliates must be at least 18 years of age.",
+            "All information submitted during registration must be accurate and genuine.",
+            "Affiliates must provide valid contact and payment details when requested.",
+            "Map My Career 360 reserves the right to approve or reject any affiliate application.",
+            "Registration does not guarantee acceptance into the program or any income."
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Referral and Lead Registration",
+      "blocks": [
+        {
+          "ul": [
+            "Each affiliate must use the referral link or other approved method provided by Map My Career 360.",
+            "Only leads properly registered and attributed to the affiliate will be considered for referral incentives.",
+            "Existing company leads, duplicate registrations, previously contacted prospects and independently generated company leads may not qualify.",
+            "The company will verify the source and authenticity of every referral.",
+            "In case of duplicate referrals or disputes, the company’s verified CRM records and lead-registration timestamps will be considered."
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Affiliate Incentives and Earnings",
+      "blocks": [
+        {
+          "ul": [
+            "Affiliates will receive incentives only for eligible admissions successfully completed through their verified referrals.",
+            "Incentives will be calculated according to the company’s officially published affiliate commission structure.",
+            "The applicable referral incentive will depend on the eligible admission, the company’s actual commission received and the relevant incentive slab.",
+            "The total referral benefit, including cash incentives and applicable rewards, will remain within the company’s maximum approved referral budget of the relevant company commission.",
+            "Incentive slabs, eligibility requirements and reward conditions may be revised by the company with prior communication.",
+            "No fixed income, minimum earnings or guaranteed number of admissions is promised."
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Admission Slabs and Rewards",
+      "blocks": [
+        {
+          "p": "The affiliate program may include the following performance levels:"
+        },
+        {
+          "ul": [
+            "1–25 eligible admissions: Incentive as per the applicable published slab.",
+            "25 or more eligible admissions: Eligibility for the announced international trip reward, subject to verification and the applicable reward conditions."
+          ]
+        },
+        {
+          "p": "The trip reward is subject to the company’s confirmation, eligibility verification, travel conditions and the official reward announcement."
+        },
+        {
+          "p": "The company reserves the right to verify all admissions before confirming any reward."
+        }
+      ]
+    },
+    {
+      "title": "Conditions for an Eligible Admission",
+      "blocks": [
+        {
+          "p": "An admission will be considered eligible only when:"
+        },
+        {
+          "ul": [
+            "The student has been successfully referred and attributed to the affiliate.",
+            "The student has completed the applicable admission process.",
+            "The required student payment has been received and successfully cleared.",
+            "The admission has been verified by Map My Career 360.",
+            "The admission has not been cancelled, withdrawn, refunded or found to be fraudulent."
+          ]
+        },
+        {
+          "p": "Admissions involving incomplete payments, false information, duplicate referrals or cancellations may be excluded from incentive calculations."
+        }
+      ]
+    },
+    {
+      "title": "Incentive Payment and Processing",
+      "blocks": [
+        {
+          "ul": [
+            "Incentive payments will be processed only after the relevant admission and payment have been verified.",
+            "Any applicable payment waiting period, student payment-completion requirement and validation period communicated by the company will apply.",
+            "The affiliate must provide accurate bank account details.",
+            "Incorrect payment details may delay incentive processing.",
+            "Applicable taxes, TDS and statutory deductions may be made as required by law.",
+            "The company may withhold disputed incentives until verification is completed."
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Affiliate Responsibilities",
+      "blocks": [
+        {
+          "p": "Affiliates agree to:"
+        },
+        {
+          "ul": [
+            "Share genuine information about Map My Career 360 and its services.",
+            "Communicate professionally with prospective students and parents.",
+            "Follow the company’s approved marketing guidelines.",
+            "Provide accurate information about courses, colleges, fees, scholarships and admission opportunities.",
+            "Obtain appropriate consent before sharing a prospective student’s personal information.",
+            "Respect student privacy and maintain confidentiality.",
+            "Avoid misleading advertisements, false claims or unethical promotional practices."
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Prohibited Activities",
+      "blocks": [
+        {
+          "p": "Affiliates must not:"
+        },
+        {
+          "ul": [
+            "Make false promises regarding guaranteed admissions, scholarships, placements, jobs or discounts.",
+            "Misrepresent themselves as employees, official representatives or authorised counsellors of Map My Career 360 unless separately authorised.",
+            "Collect student fees, admission payments or other money on behalf of the company without written authorisation.",
+            "Use fake leads, duplicate registrations or fabricated student details.",
+            "Share misleading advertisements or unauthorised promotional material.",
+            "Use spam calls, bulk unsolicited messages or deceptive marketing practices.",
+            "Misuse the company’s name, logo, brand identity or intellectual property.",
+            "Promise commission, benefits or rewards to other people on behalf of the company without written approval."
+          ]
+        }
+      ]
+    },
+    {
+      "title": "No Employment or Partnership Relationship",
+      "blocks": [
+        {
+          "ul": [
+            "Participation in the affiliate program does not create an employer–employee, legal partnership, franchise, agency or joint venture relationship.",
+            "Affiliates participate independently and are responsible for their own activities.",
+            "Affiliates are not authorised to sign agreements, make commitments or create financial obligations on behalf of Map My Career 360.",
+            "Affiliates are not entitled to employee benefits, fixed salaries, reimbursements or other employment-related benefits."
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Student Information and Data Privacy",
+      "blocks": [
+        {
+          "ul": [
+            "Affiliates must share student information only with appropriate consent.",
+            "Student contact details and personal information must not be sold, misused, disclosed or shared with unauthorised third parties.",
+            "Affiliates must use student information only for the intended referral and counselling process.",
+            "The company may process submitted information in accordance with its Privacy Policy and applicable data protection laws."
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Suspension and Termination",
+      "blocks": [
+        {
+          "p": "Map My Career 360 reserves the right to:"
+        },
+        {
+          "ul": [
+            "Suspend or terminate an affiliate account for violations of these terms.",
+            "Reject fraudulent, duplicate or unauthorised referrals.",
+            "Withhold incentives associated with disputed, fraudulent or ineligible admissions.",
+            "Disqualify affiliates involved in misleading promotions or misuse of company information.",
+            "Modify or discontinue the affiliate program in accordance with applicable law and appropriate communication."
+          ]
+        },
+        {
+          "p": "Any valid, verified and payable incentive accrued before termination will be reviewed and settled in accordance with these terms, subject to applicable deductions and unresolved disputes."
+        }
+      ]
+    },
+    {
+      "title": "Changes to the Affiliate Program",
+      "blocks": [
+        {
+          "p": "Map My Career 360 reserves the right to update the affiliate program, incentive slabs, eligibility conditions, promotional guidelines and rewards."
+        },
+        {
+          "p": "Any material changes will be communicated through the website, registered email address, WhatsApp or other official communication channels."
+        }
+      ]
+    },
+    {
+      "title": "Limitation of Responsibility",
+      "blocks": [
+        {
+          "p": "Map My Career 360 shall not be responsible for:"
+        },
+        {
+          "ul": [
+            "An affiliate’s personal expenses or promotional costs.",
+            "Any income expectation or financial commitment made by an affiliate.",
+            "Incorrect information independently communicated by an affiliate.",
+            "Delays arising from incomplete student payments, payment verification, banking issues or incorrect affiliate details.",
+            "Any unauthorised promise or commitment made by an affiliate."
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Governing Law and Disputes",
+      "blocks": [
+        {
+          "p": "These terms shall be governed by the applicable laws of India. Any disputes arising from participation in the affiliate program shall be addressed through good-faith discussions. Subject to applicable law, the competent courts in Bengaluru, Karnataka shall have jurisdiction."
+        }
+      ]
+    },
+    {
+      "title": "Acceptance and Declaration",
+      "blocks": [
+        {
+          "p": "By selecting the acceptance checkbox and registering for the Map My Career 360 Affiliate Program, I confirm that:"
+        },
+        {
+          "ul": [
+            "I have read and understood the Terms & Conditions.",
+            "I agree to follow the company’s affiliate policies and promotional guidelines.",
+            "I understand that affiliate income is performance-based and not guaranteed.",
+            "I understand that incentives are subject to successful admissions, payment verification and the company’s approved commission structure.",
+            "I will not make false promises or misrepresent the company.",
+            "I understand that violation of these terms may result in suspension or termination of my affiliate account."
+          ]
+        },
+        {
+          "p": "I voluntarily agree to participate in the Map My Career 360 Affiliate Program under the above Terms & Conditions."
+        }
+      ]
+    }
+  ],
+  "declaration": {
+    "heading": "Affiliate registration declaration",
+    "terms": "I have read and agree to the Affiliate Program Terms & Conditions and Disclaimer.",
+    "privacy": "I have read the Privacy Policy and consent to the processing of my registration information for this program."
+  }
+};
+
+const escHtml = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+function referralTermsEmailHtml(name, acceptedAt) {
+  const first = escHtml(String(name || 'there').split(' ')[0]);
+  const body = REFERRAL_TERMS.sections.map((sec, i) => {
+    const blocks = sec.blocks.map((bl) => bl.p
+      ? `<p style="margin:0 0 8px;">${escHtml(bl.p)}</p>`
+      : `<ul style="margin:0 0 8px;padding-left:20px;">${bl.ul.map((x) => `<li style="margin:0 0 4px;">${escHtml(x)}</li>`).join('')}</ul>`).join('');
+    return `<h4 style="margin:16px 0 6px;color:#1f2a3c;font-size:15px;">${i + 1}. ${escHtml(sec.title)}</h4>${blocks}`;
+  }).join('');
+  const d = REFERRAL_TERMS.declaration;
+  return `
+  <div style="background:#e7ecf3;padding:32px 16px;font-family:Arial,Helvetica,sans-serif;">
+    <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:20px;padding:30px 28px;">
+      <h2 style="margin:0 0 4px;color:#1f2a3c;font-size:22px;">${escHtml(REFERRAL_TERMS.title)}</h2>
+      <p style="margin:0 0 18px;color:#6b7a90;font-size:14px;">${escHtml(REFERRAL_TERMS.subtitle)} (v${REFERRAL_TERMS_VERSION})</p>
+      <p style="color:#1f2a3c;font-size:15px;">Hi ${first}, thank you for registering for our Affiliate Program. This is your copy of the terms you accepted on <strong>${new Date(acceptedAt).toLocaleString('en-IN')}</strong>.</p>
+      <div style="color:#1f2a3c;font-size:14px;line-height:1.55;">
+        <p>${escHtml(REFERRAL_TERMS.intro)}</p>${body}
+        <h4 style="margin:18px 0 6px;font-size:15px;">${escHtml(d.heading)}</h4>
+        <p style="margin:0 0 4px;">&#9745; ${escHtml(d.terms)}</p>
+        <p style="margin:0;">&#9745; ${escHtml(d.privacy)}</p>
+      </div>
+      <p style="color:#6b7a90;font-size:12px;margin-top:18px;">You can now share your referral link from the Refer &amp; Earn menu in your dashboard. Keep this email for your records.</p>
+    </div>
+  </div>`;
+}
+
+function referralTermsText(name, acceptedAt) {
+  const lines = [`Hi ${name || ''},`, '', `You accepted the ${REFERRAL_TERMS.subtitle} (v${REFERRAL_TERMS_VERSION}) on ${new Date(acceptedAt).toLocaleString('en-IN')}.`, '', REFERRAL_TERMS.intro, ''];
+  REFERRAL_TERMS.sections.forEach((sec, i) => {
+    lines.push(`${i + 1}. ${sec.title}`);
+    sec.blocks.forEach((bl) => { if (bl.p) lines.push(bl.p); else bl.ul.forEach((x) => lines.push(`  - ${x}`)); });
+    lines.push('');
+  });
+  lines.push(REFERRAL_TERMS.declaration.heading, `[x] ${REFERRAL_TERMS.declaration.terms}`, `[x] ${REFERRAL_TERMS.declaration.privacy}`);
+  return lines.join('\n');
+}
+
+async function sendReferralTermsCopy(student, acceptedAt) {
+  if (!mailer) { console.log(`[Affiliate terms - SMTP not configured] ${student.email}`); return false; }
+  const info = await mailer.sendMail({
+    from: process.env.MAIL_FROM || process.env.SMTP_USER, to: student.email,
+    subject: 'Your Map My Career 360 Affiliate Program Terms & Conditions',
+    text: referralTermsText(student.fullName, acceptedAt), html: referralTermsEmailHtml(student.fullName, acceptedAt),
+  });
+  return !(info.rejected && info.rejected.length);
+}
+
+// accepted only counts if it is for the CURRENT version of the terms
+const hasAcceptedCurrentTerms = (s) => !!(s?.referralAgreement?.accepted && s.referralAgreement.version === REFERRAL_TERMS_VERSION);
+
+app.get('/api/referrals/agreement', authRequired, async (req, res) => {
+  if (req.user.role !== 'student') return res.status(403).json({ success: false, message: 'Students only' });
+  const s = await Student.findById(req.user.id).select('referralAgreement').lean();
+  res.json({
+    success: true, version: REFERRAL_TERMS_VERSION, terms: REFERRAL_TERMS,
+    accepted: hasAcceptedCurrentTerms(s), acceptedAt: s?.referralAgreement?.acceptedAt || null,
+  });
+});
+
+app.post('/api/referrals/agreement', authRequired, async (req, res) => {
+  try {
+    if (req.user.role !== 'student') return res.status(403).json({ success: false, message: 'Students only' });
+    if (req.body.agree !== true) return res.status(400).json({ success: false, message: 'Please tick the box to agree to the Terms & Conditions and Disclaimer.' });
+    if (req.body.privacyConsent !== true) return res.status(400).json({ success: false, message: 'Please tick the box to confirm you have read the Privacy Policy.' });
+    const student = await Student.findById(req.user.id);
+    if (!student) return res.status(404).json({ success: false, message: 'Not found' });
+    if (hasAcceptedCurrentTerms(student)) return res.json({ success: true, accepted: true, alreadyAccepted: true });
+
+    const acceptedAt = new Date();
+    student.referralAgreement = {
+      accepted: true, privacyConsent: true, version: REFERRAL_TERMS_VERSION, acceptedAt,
+      ip: String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(),
+    };
+    await student.save();
+
+    let emailed = false;
+    try {
+      emailed = await sendReferralTermsCopy(student, acceptedAt);
+      if (emailed) await Student.updateOne({ _id: student._id }, { 'referralAgreement.emailedAt': new Date() });
+    } catch (e) { console.error('[Affiliate terms email failed]', e.message); }
+
+    res.json({ success: true, accepted: true, emailed, email: student.email });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.get('/api/referrals/network', authRequired, async (req, res) => {
+  try {
+    if (req.user.role !== 'student') return res.status(403).json({ success: false, message: 'Students only' });
+    const me = await Student.findById(req.user.id).lean();
+    if (!me) return res.status(404).json({ success: false, message: 'Not found' });
+
+    const settings = await getReferralSettings();
+    const chain = await getReferralChain(me);
+    const myLevel = chain.length;
+
+    const lvl1 = await Student.find({ referredBy: me.referralCode })
+      .select('fullName referralCode createdAt admission.status').sort({ createdAt: -1 }).limit(200).lean();
+    const lvl2 = lvl1.length
+      ? await Student.find({ referredBy: { $in: lvl1.map((s) => s.referralCode) } })
+          .select('fullName referredBy createdAt admission.status').sort({ createdAt: -1 }).limit(500).lean()
+      : [];
+
+    const ids = [...lvl1, ...lvl2].map((s) => s._id);
+    const [subbedIds, earnings, payouts] = await Promise.all([
+      ids.length ? Subscription.distinct('student', { student: { $in: ids } }) : [],
+      ReferralEarning.find({ beneficiary: me._id }).sort({ createdAt: -1 }).limit(300).lean(),
+      ReferralPayout.find({ student: me._id }).sort({ createdAt: -1 }).limit(20).lean(),
+    ]);
+    const subbed = new Set(subbedIds.map(String));
+
+    const earnedFrom = {};
+    earnings.filter((e) => e.status !== 'cancelled').forEach((e) => {
+      const k = String(e.sourceStudent);
+      earnedFrom[k] = (earnedFrom[k] || 0) + e.amount;
+    });
+    const nameById = {};
+    [...lvl1, ...lvl2].forEach((s) => { nameById[String(s._id)] = shortName(s.fullName); });
+
+    const toNode = (s, level) => ({
+      id: String(s._id), name: shortName(s.fullName), level,
+      joinedAt: s.createdAt, subscribed: subbed.has(String(s._id)),
+      admitted: s.admission?.status === 'admitted',
+      earned: earnedFrom[String(s._id)] || 0,
+    });
+    const children1 = lvl1.map((s) => ({
+      ...toNode(s, myLevel + 1),
+      children: lvl2.filter((x) => x.referredBy === s.referralCode).map((x) => toNode(x, myLevel + 2)),
+    }));
+
+    const live = earnings.filter((e) => e.status !== 'cancelled');
+    const sum = (st) => live.filter((e) => st.includes(e.status)).reduce((a, e) => a + e.amount, 0);
+    const wallet = {
+      totalEarned: sum(['approved', 'processing', 'paid']),
+      available: sum(['approved']),
+      processing: sum(['processing']),
+      paid: sum(['paid']),
+    };
+
+    const directSubscribed = children1.filter((c) => c.subscribed).length;
+    const k = me.kyc || {};
+
+    res.json({
+      success: true,
+      me: { name: me.fullName, referralCode: me.referralCode, level: myLevel, referredBy: chain[0] ? shortName(chain[0].fullName) : '' },
+      settings: {
+        directAmount: settings.directAmount, overridePercent: settings.overridePercent, overrideLevel: settings.overrideLevel,
+        resortTarget: settings.resortTarget, internationalTarget: settings.internationalTarget,
+        videoUrl: settings.videoUrl, videoTitle: settings.videoTitle, videoDescription: settings.videoDescription,
+      },
+      tree: children1,
+      levels: {
+        self: { level: myLevel },
+        l1: {
+          level: myLevel + 1, joined: children1.length, subscribed: directSubscribed,
+          admitted: children1.filter((c) => c.admitted).length,
+          earned: live.filter((e) => e.level === myLevel + 1 && e.kind !== 'subscription_override').reduce((a, e) => a + e.amount, 0),
+        },
+        l2: {
+          level: myLevel + 2, joined: lvl2.length, subscribed: lvl2.filter((s) => subbed.has(String(s._id))).length,
+          admitted: lvl2.filter((s) => s.admission?.status === 'admitted').length,
+          earned: live.filter((e) => e.kind === 'subscription_override').reduce((a, e) => a + e.amount, 0),
+        },
+      },
+      wallet,
+      earnings: earnings.slice(0, 50).map((e) => ({
+        id: String(e._id), from: nameById[String(e.sourceStudent)] || 'Candidate', kind: e.kind, level: e.level,
+        amount: e.amount, status: e.status, createdAt: e.createdAt,
+      })),
+      payouts: payouts.map((p) => ({ id: String(p._id), amount: p.amount, mode: p.mode, status: p.status, utr: p.utr, createdAt: p.createdAt })),
+      trips: { directSubscribed, resortTarget: settings.resortTarget, internationalTarget: settings.internationalTarget },
+      bank: {
+        status: k.status || 'not_submitted', accountHolderName: k.accountHolderName || '', bankName: k.bankName || '',
+        accountMasked: maskAccount(k.accountNumber), ifsc: k.ifsc || '', upiId: k.upiId || '',
+      },
+    });
+  } catch (err) {
+    console.error('[referral network]', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/* ============================================================================
+ *  REFERRAL NETWORK - ADMIN  (admission, payouts via RazorpayX, settings)
+ * ==========================================================================*/
+app.get('/api/admin/referral-network/settings', adminOnly, async (req, res) => {
+  res.json({ success: true, settings: await getReferralSettings() });
+});
+
+app.put('/api/admin/referral-network/settings', adminOnly, async (req, res) => {
+  try {
+    const num = ['directAmount', 'overridePercent', 'overrideLevel', 'admissionCommission', 'resortTarget', 'internationalTarget', 'minPayout'];
+    const str = ['videoUrl', 'videoTitle', 'videoDescription'];
+    const updates = {};
+    for (const f of num) {
+      if (req.body[f] === undefined) continue;
+      const v = Number(req.body[f]);
+      if (!Number.isFinite(v) || v < 0) return res.status(400).json({ success: false, message: `${f} must be a positive number` });
+      updates[f] = v;
+    }
+    if (updates.overridePercent > 100) return res.status(400).json({ success: false, message: 'overridePercent cannot exceed 100' });
+    str.forEach((f) => { if (req.body[f] !== undefined) updates[f] = String(req.body[f]).trim(); });
+    if (updates.videoUrl && !/^https?:\/\//i.test(updates.videoUrl)) {
+      return res.status(400).json({ success: false, message: 'Video link must start with http:// or https://' });
+    }
+    await getReferralSettings();
+    const settings = await ReferralSettings.findOneAndUpdate({ key: 'default' }, updates, { new: true }).lean();
+    res.json({ success: true, settings });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.get('/api/admin/referral-network/overview', adminOnly, async (req, res) => {
+  try {
+    const [totals, payableRaw, referredCount, admittedCount] = await Promise.all([
+      ReferralEarning.aggregate([{ $match: { status: { $ne: 'cancelled' } } }, { $group: { _id: '$status', total: { $sum: '$amount' } } }]),
+      ReferralEarning.aggregate([
+        { $match: { status: 'approved' } },
+        { $group: { _id: '$beneficiary', amount: { $sum: '$amount' }, count: { $sum: 1 } } },
+        { $sort: { amount: -1 } }, { $limit: 200 },
+      ]),
+      Student.countDocuments({ referredBy: { $ne: '' } }),
+      Student.countDocuments({ 'admission.status': 'admitted', referredBy: { $ne: '' } }),
+    ]);
+    const t = {}; totals.forEach((x) => { t[x._id] = x.total; });
+
+    const students = await Student.find({ _id: { $in: payableRaw.map((p) => p._id) } })
+      .select('fullName email phone kyc.status kyc.bankName kyc.accountNumber kyc.ifsc kyc.upiId kyc.accountHolderName').lean();
+    const byId = {}; students.forEach((s) => { byId[String(s._id)] = s; });
+
+    res.json({
+      success: true,
+      razorpayXConfigured: !!process.env.RAZORPAYX_ACCOUNT_NUMBER,
+      totals: { pending: t.approved || 0, processing: t.processing || 0, paid: t.paid || 0 },
+      referredCount, admittedCount,
+      payable: payableRaw.map((p) => {
+        const s = byId[String(p._id)] || {};
+        return {
+          studentId: String(p._id), name: s.fullName, email: s.email, phone: s.phone,
+          amount: p.amount, count: p.count,
+          kycStatus: s.kyc?.status || 'not_submitted', bankName: s.kyc?.bankName || '',
+          accountMasked: maskAccount(s.kyc?.accountNumber), ifsc: s.kyc?.ifsc || '', hasUpi: !!s.kyc?.upiId,
+        };
+      }),
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.get('/api/admin/referral-network/earnings', adminOnly, async (req, res) => {
+  const { page, limit, skip } = getPagination(req);
+  const filter = {};
+  if (req.query.status) filter.status = req.query.status;
+  if (req.query.kind) filter.kind = req.query.kind;
+  const [rows, total] = await Promise.all([
+    ReferralEarning.find(filter).populate('beneficiary', 'fullName email').populate('sourceStudent', 'fullName email')
+      .sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+    ReferralEarning.countDocuments(filter),
+  ]);
+  paginatedResponse(res, { data: rows, total, page, limit, extraKey: 'earnings' });
+});
+
+// Referred candidates + admission status (this is where admin marks admission)
+app.get('/api/admin/referral-network/candidates', adminOnly, async (req, res) => {
+  try {
+    const { page, limit, skip } = getPagination(req);
+    const filter = { referredBy: { $ne: '' } };
+    if (req.query.admission === 'admitted') filter['admission.status'] = 'admitted';
+    if (req.query.admission === 'not_admitted') filter['admission.status'] = { $ne: 'admitted' };
+    if (req.query.search) {
+      const rx = new RegExp(escapeRegex(String(req.query.search).slice(0, 60)), 'i');
+      filter.$or = [{ fullName: rx }, { email: rx }, { phone: rx }];
+    }
+    const [students, total] = await Promise.all([
+      Student.find(filter).select('fullName email phone referredBy createdAt admission').sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+      Student.countDocuments(filter),
+    ]);
+    const referrers = await Student.find({ referralCode: { $in: [...new Set(students.map((s) => s.referredBy))] } }).select('fullName referralCode').lean();
+    const refByCode = {}; referrers.forEach((r) => { refByCode[r.referralCode] = r.fullName; });
+    const subbed = new Set((await Subscription.distinct('student', { student: { $in: students.map((s) => s._id) } })).map(String));
+    const data = students.map((s) => ({
+      ...s, referrerName: refByCode[s.referredBy] || s.referredBy, subscribed: subbed.has(String(s._id)),
+    }));
+    paginatedResponse(res, { data, total, page, limit, extraKey: 'candidates' });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.put('/api/admin/referral-network/admission/:studentId', adminOnly, async (req, res) => {
+  try {
+    const student = await Student.findById(req.params.studentId);
+    if (!student) return res.status(404).json({ success: false, message: 'Student not found' });
+    const admitted = req.body.admitted !== false;
+
+    if (admitted) {
+      const commission = Number(req.body.commissionAmount);
+      if (!Number.isFinite(commission) || commission < 0) return res.status(400).json({ success: false, message: 'Enter a valid commission amount' });
+      student.admission = {
+        status: 'admitted', college: String(req.body.college || '').trim(), course: String(req.body.course || '').trim(),
+        admittedAt: req.body.admittedAt ? new Date(req.body.admittedAt) : new Date(),
+        commissionAmount: commission, note: String(req.body.note || '').trim(), markedBy: req.user.id,
+      };
+      await student.save();
+      const credited = await creditAdmissionCommission(student, commission, req.user.id);
+      return res.json({ success: true, credited: !!credited, message: credited ? 'Admission saved and commission credited to the referrer.' : 'Admission saved. No commission credited (no referrer, zero amount, or already credited).' });
+    }
+
+    // un-mark: cancel the commission only if it has not been paid out yet
+    const earning = await ReferralEarning.findOne({ sourceStudent: student._id, kind: 'admission' });
+    if (earning && ['processing', 'paid'].includes(earning.status)) {
+      return res.status(409).json({ success: false, message: 'Commission is already being paid / paid, so admission cannot be reverted.' });
+    }
+    if (earning) { earning.status = 'cancelled'; await earning.save(); }
+    student.admission = { status: 'none', college: '', course: '', commissionAmount: 0, note: '' };
+    await student.save();
+    res.json({ success: true, message: 'Admission reverted and commission cancelled.' });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.get('/api/admin/referral-network/payouts', adminOnly, async (req, res) => {
+  const { page, limit, skip } = getPagination(req);
+  const [rows, total] = await Promise.all([
+    ReferralPayout.find().populate('student', 'fullName email').sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+    ReferralPayout.countDocuments(),
+  ]);
+  paginatedResponse(res, { data: rows, total, page, limit, extraKey: 'payouts' });
+});
+
+/* ---- DISABLED FOR NOW (Razorpay payout, status sync and webhook) - client will enable Razorpay payouts in future.
+   Code kept intentionally; remove this comment wrapper to re-enable. ----
+// Pay a student's whole available balance through RazorpayX (NEFT / IMPS / UPI)
+app.post('/api/admin/referral-network/payouts', adminOnly, async (req, res) => {
+  let payout = null;
+  let claimedIds = [];
+  try {
+    if (!process.env.RAZORPAYX_ACCOUNT_NUMBER) {
+      return res.status(400).json({ success: false, message: 'RAZORPAYX_ACCOUNT_NUMBER is not set in the server .env - add your RazorpayX account number first.' });
+    }
+    const mode = String(req.body.mode || '').toUpperCase();
+    if (!['NEFT', 'IMPS', 'UPI'].includes(mode)) return res.status(400).json({ success: false, message: 'Mode must be NEFT, IMPS or UPI' });
+
+    const student = await Student.findById(req.body.studentId);
+    if (!student) return res.status(404).json({ success: false, message: 'Student not found' });
+    if (student.kyc?.status !== 'verified') return res.status(400).json({ success: false, message: 'KYC must be verified before paying out.' });
+    if (mode === 'UPI' && !student.kyc?.upiId) return res.status(400).json({ success: false, message: 'This student has no UPI ID on file.' });
+
+    const settings = await getReferralSettings();
+    const earnings = await ReferralEarning.find({ beneficiary: student._id, status: 'approved' }).select('_id amount').lean();
+    const total = earnings.reduce((a, e) => a + e.amount, 0);
+    if (!earnings.length || total < Math.max(1, settings.minPayout)) {
+      return res.status(400).json({ success: false, message: 'No payable balance (or below the minimum payout).' });
+    }
+
+    payout = await ReferralPayout.create({ student: student._id, amount: total, mode, initiatedBy: req.user.id, earningsCount: earnings.length });
+
+    // Atomically claim these earnings so two admins can't pay the same money twice
+    const claim = await ReferralEarning.updateMany(
+      { _id: { $in: earnings.map((e) => e._id) }, status: 'approved' },
+      { status: 'processing', payout: payout._id }
+    );
+    claimedIds = earnings.map((e) => e._id);
+    if (claim.modifiedCount !== earnings.length) throw new Error('Balance changed while paying - please refresh and try again.');
+
+    const fundAccountId = await ensureFundAccount(student.toObject(), mode);
+    payout.razorpayFundAccountId = fundAccountId;
+
+    const rzp = await rzpRequest('POST', '/payouts', {
+      account_number: process.env.RAZORPAYX_ACCOUNT_NUMBER,
+      fund_account_id: fundAccountId,
+      amount: Math.round(total * 100),
+      currency: 'INR', mode, purpose: 'payout',
+      queue_if_low_balance: true,
+      reference_id: String(payout._id),
+      narration: 'MapMyCareer360 referral',
+    }, { 'X-Payout-Idempotency': String(payout._id) });
+
+    payout.razorpayPayoutId = rzp.id;
+    await applyPayoutStatus(payout, rzp);
+    res.json({ success: true, payout });
+  } catch (err) {
+    console.error('[RazorpayX payout failed]', err.data || err);
+    if (payout) {
+      // Only roll back if Razorpay never accepted the payout
+      if (!payout.razorpayPayoutId) {
+        await ReferralEarning.updateMany({ payout: payout._id, status: 'processing' }, { $set: { status: 'approved' }, $unset: { payout: 1 } });
+        payout.status = 'failed'; payout.failureReason = err.message; await payout.save().catch(() => {});
+      }
+    }
+    res.status(err.status && err.status < 500 ? 400 : 500).json({ success: false, message: err.message });
+  }
+});
+
+app.post('/api/admin/referral-network/payouts/:id/sync', adminOnly, async (req, res) => {
+  try {
+    const payout = await ReferralPayout.findById(req.params.id);
+    if (!payout || !payout.razorpayPayoutId) return res.status(404).json({ success: false, message: 'Payout not found' });
+    const rzp = await rzpRequest('GET', `/payouts/${payout.razorpayPayoutId}`);
+    await applyPayoutStatus(payout, rzp);
+    res.json({ success: true, payout });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// RazorpayX webhook: set the URL in Razorpay Dashboard -> Webhooks, events payout.processed / payout.failed / payout.reversed / payout.rejected
+app.post('/api/webhooks/razorpayx', async (req, res) => {
+  try {
+    const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    if (!secret || !req.rawBody) return res.status(400).json({ success: false });
+    const expected = crypto.createHmac('sha256', secret).update(req.rawBody).digest('hex');
+    const given = String(req.headers['x-razorpay-signature'] || '');
+    if (given.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected))) {
+      return res.status(400).json({ success: false });
+    }
+    const entity = req.body?.payload?.payout?.entity;
+    if (entity?.id) {
+      const payout = await ReferralPayout.findOne({ razorpayPayoutId: entity.id });
+      if (payout) await applyPayoutStatus(payout, entity);
+    }
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[RazorpayX webhook]', err);
+    res.status(500).json({ success: false });
+  }
+});
+---- END DISABLED ---- */
+
+/* ============================================================================
+ *  GOOGLE REVIEWS - live from Google Places API (New)
+ *  Needs GOOGLE_PLACES_API_KEY in .env. The business is found either by
+ *  GOOGLE_PLACE_ID (if you have it) or automatically by name using
+ *  GOOGLE_PLACE_QUERY (default "Mapmycareer360").
+ *  If anything is missing / fails, the website falls back to sample reviews.
+ *  Cached for 12 hours to keep Google billing near zero.
+ * ==========================================================================*/
+const GOOGLE_REVIEWS_TTL_MS = 12 * 60 * 60 * 1000;
+let googleReviewsCache = { at: 0, data: null };
+let resolvedPlaceId = '';
+
+async function resolveGooglePlaceId(key) {
+  if (process.env.GOOGLE_PLACE_ID) return process.env.GOOGLE_PLACE_ID;
+  if (resolvedPlaceId) return resolvedPlaceId;
+  const r = await fetch('https://places.googleapis.com/v1/places:searchText', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': 'places.id,places.displayName' },
+    body: JSON.stringify({ textQuery: process.env.GOOGLE_PLACE_QUERY || 'Mapmycareer360' }),
+  });
+  const g = await r.json();
+  if (!r.ok) throw new Error(g?.error?.message || `Google search API ${r.status}`);
+  if (!g.places || !g.places.length) throw new Error('Business not found on Google Maps');
+  resolvedPlaceId = g.places[0].id;
+  return resolvedPlaceId;
+}
+
+app.get('/api/google-reviews', async (req, res) => {
+  const key = process.env.GOOGLE_PLACES_API_KEY;
+  if (!key) return res.json({ success: true, configured: false, reviews: [] });
+
+  if (googleReviewsCache.data && Date.now() - googleReviewsCache.at < GOOGLE_REVIEWS_TTL_MS) {
+    return res.json(googleReviewsCache.data);
+  }
+  try {
+    const placeId = await resolveGooglePlaceId(key);
+    const r = await fetch(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}?languageCode=en`, {
+      headers: { 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': 'displayName,rating,userRatingCount,googleMapsUri,reviews' },
+    });
+    const g = await r.json();
+    if (!r.ok) throw new Error(g?.error?.message || `Google API ${r.status}`);
+
+    const data = {
+      success: true, configured: true,
+      name: g.displayName?.text || '',
+      rating: g.rating || null,
+      totalCount: g.userRatingCount || 0,
+      mapsUrl: g.googleMapsUri || '',
+      writeReviewUrl: `https://search.google.com/local/writereview?placeid=${encodeURIComponent(placeId)}`,
+      reviews: (g.reviews || []).map((v) => ({
+        author: v.authorAttribution?.displayName || 'Google user',
+        authorUrl: v.authorAttribution?.uri || '',
+        photo: v.authorAttribution?.photoUri || '',
+        rating: v.rating,
+        when: v.relativePublishTimeDescription || '',
+        text: v.text?.text || v.originalText?.text || '',
+      })),
+    };
+    googleReviewsCache = { at: Date.now(), data };
+    res.json(data);
+  } catch (err) {
+    console.error('[Google reviews]', err.message);
+    if (googleReviewsCache.data) return res.json(googleReviewsCache.data); // serve last good copy
+    res.json({ success: true, configured: true, error: true, reviews: [] });
+  }
+});
 
 /* ============================================================================
  *  404 + ERROR HANDLER
