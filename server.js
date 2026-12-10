@@ -758,6 +758,24 @@ async function getReferralSettings() {
   ).lean();
 }
 
+/* ---- Individual (pay-per-tool) prices, editable from Admin > Subscriptions ---- */
+const toolPriceSchema = new Schema({
+  key: { type: String, default: 'default', unique: true },
+  assessment: { type: Number, default: 199, min: 1 },
+  kcet: { type: Number, default: 99, min: 1 },
+  pgcet: { type: Number, default: 99, min: 1 },
+}, { timestamps: true });
+const ToolPrice = model('ToolPrice', toolPriceSchema);
+
+async function getToolPrices() {
+  const doc = await ToolPrice.findOneAndUpdate(
+    { key: 'default' },
+    { $setOnInsert: { key: 'default' } },
+    { new: true, upsert: true, setDefaultsOnInsert: true }
+  ).lean();
+  return { assessment: doc.assessment, kcet: doc.kcet, pgcet: doc.pgcet };
+}
+
 const referralEarningSchema = new Schema({
   beneficiary: { type: Schema.Types.ObjectId, ref: 'Student', required: true },
   sourceStudent: { type: Schema.Types.ObjectId, ref: 'Student', required: true }, // the candidate who triggered it
@@ -2282,7 +2300,7 @@ function sanitizeStudent(s) {
 app.get('/api/students/dashboard', authRequired, async (req, res) => {
   if (req.user.role !== 'student') return res.status(403).json({ success: false, message: 'Students only' });
   const studentId = req.user.id;
-  const [student, subscription, assessments, payments, predictorLeads, collegeInterests] = await Promise.all([
+  const [student, subscription, assessments, payments, predictorLeads, collegeInterests, toolPrices] = await Promise.all([
     Student.findById(studentId).lean(),
     Subscription.findOne({ student: studentId, status: 'active', endDate: { $gte: new Date() } }).populate('plan').lean(),
     // Dashboard only needs recent history at a glance - full history lives behind
@@ -2294,6 +2312,7 @@ app.get('/api/students/dashboard', authRequired, async (req, res) => {
     // the "Career Tools" access cards without changing how gating works.
     PredictorLead.find({ student: studentId }).select('examType accessType createdAt').sort({ createdAt: -1 }).lean(),
     CollegeInterest.find({ student: studentId }).populate('colleges', 'name location image logo ranking rating').sort({ createdAt: -1 }).limit(12).lean(),
+    getToolPrices(),
   ]);
 
   const subscriptionActive = !!subscription;
@@ -2319,6 +2338,7 @@ app.get('/api/students/dashboard', authRequired, async (req, res) => {
     activeSubscription: subscription,
     assessmentHistory: assessments,
     paymentHistory: payments,
+    toolPrices,
     moduleAccess: {
       subscription: subscriptionActive,
       assessment: assessmentUnlocked,
@@ -2496,6 +2516,43 @@ app.post('/api/payments/verify', async (req, res) => {
 }); 
 
 
+/* ---- Individual tool prices ---- */
+app.get('/api/tool-prices', async (req, res) => {
+  try {
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, prices: await getToolPrices() });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.get('/api/admin/tool-prices', adminOnly, async (req, res) => {
+  try {
+    res.json({ success: true, prices: await getToolPrices() });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.put('/api/admin/tool-prices', adminOnly, async (req, res) => {
+  try {
+    const updates = {};
+    for (const f of ['assessment', 'kcet', 'pgcet']) {
+      if (req.body[f] === undefined) continue;
+      const v = Math.round(Number(req.body[f]));
+      if (!Number.isFinite(v) || v < 1) {
+        return res.status(400).json({ success: false, message: f + ' price must be at least Rs 1' });
+      }
+      updates[f] = v;
+    }
+    await getToolPrices(); // make sure the document exists
+    await ToolPrice.updateOne({ key: 'default' }, { $set: updates });
+    res.json({ success: true, prices: await getToolPrices() });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 /* ---- Manage Promo Codes ---- */
 app.get('/api/admin/promo-codes', adminOnly, async (req, res) => {
   const { page, limit, skip } = getPagination(req);
@@ -2622,18 +2679,20 @@ app.delete('/api/admin/education-levels/:id', adminOnly, async (req, res) => {
 app.get('/api/assessment/access', authRequired, async (req, res) => {
   if (req.user.role !== 'student') return res.status(403).json({ success: false, message: 'Students only' });
   const activeSub = await Subscription.findOne({ student: req.user.id, status: 'active', endDate: { $gte: new Date() } });
-  res.json({ success: true, freeAccess: !!activeSub, assessmentFee: 199 });
+  res.json({ success: true, freeAccess: !!activeSub, assessmentFee: (await getToolPrices()).assessment });
 });
 
 app.post('/api/assessment/pay', authRequired, async (req, res) => {
+  let assessmentFee = 199;
+  try { assessmentFee = (await getToolPrices()).assessment; } catch (e) { /* fall back to default */ }
   try {
     const rzpOrder = await razorpay.orders.create({
-      amount: 199 * 100,
+      amount: assessmentFee * 100,
       currency: 'INR',
       receipt: makeInvoiceNumber(),
     });
     const payment = await Payment.create({
-      student: req.user.id, purpose: 'assessment', amount: 199, gateway: 'razorpay',
+      student: req.user.id, purpose: 'assessment', amount: assessmentFee, gateway: 'razorpay',
       gatewayOrderId: rzpOrder.id, status: 'created', invoiceNumber: rzpOrder.receipt,
     });
     res.json({
@@ -2847,7 +2906,7 @@ app.post('/api/predictors/kcet', validate({
         return res.status(402).json({
           success: false,
           subscriptionRequired: true,
-          oneTimeFee: PREDICTOR_ONE_TIME_FEE,
+          oneTimeFee: (await getToolPrices()).kcet,
           message: 'Subscribe or pay a one-time fee to unlock KCET college predictions',
         });
       }
@@ -3000,7 +3059,7 @@ app.post('/api/predictors/pgcet', validate({
         return res.status(402).json({
           success: false,
           subscriptionRequired: true,
-          oneTimeFee: PREDICTOR_ONE_TIME_FEE,
+          oneTimeFee: (await getToolPrices()).pgcet,
           message: 'Subscribe or pay a one-time fee to unlock PGCET college predictions',
         });
       }
@@ -3053,6 +3112,8 @@ app.post('/api/predictors/pgcet', validate({
 });
 
 app.post('/api/predictors/pay', async (req, res) => {
+  let predictorFee = PREDICTOR_ONE_TIME_FEE;
+  try { predictorFee = (await getToolPrices())[req.body && req.body.examType === 'pgcet' ? 'pgcet' : 'kcet']; } catch (e) { /* fall back to default */ }
   try {
     const header = req.headers.authorization || '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : null;
@@ -3062,13 +3123,13 @@ app.post('/api/predictors/pay', async (req, res) => {
     }
 
     const rzpOrder = await razorpay.orders.create({
-      amount: PREDICTOR_ONE_TIME_FEE * 100,
+      amount: predictorFee * 100,
       currency: 'INR',
       receipt: makeInvoiceNumber(),
     });
 
     const payment = await Payment.create({
-      student: studentId, purpose: 'predictor', amount: PREDICTOR_ONE_TIME_FEE,
+      student: studentId, purpose: 'predictor', amount: predictorFee,
       gateway: 'razorpay', gatewayOrderId: rzpOrder.id, status: 'created', invoiceNumber: rzpOrder.receipt,
     });
 
