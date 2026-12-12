@@ -314,7 +314,42 @@ predictorLeadSchema.index({ phone: 1 });
 
 const PredictorLead = model('PredictorLead', predictorLeadSchema);
 
+// ---- Blog posts (admin-managed) ----
+const blogPostSchema = new Schema({
+  title: { type: String, required: true, trim: true },
+  slug: { type: String, required: true, unique: true, lowercase: true, trim: true },
+  excerpt: { type: String, default: '', maxlength: 400 },
+  // Plain text. Blank line = new paragraph. A line like ![alt](/uploads/x.jpg) = inline image.
+  content: { type: String, default: '' },
+  coverImage: { type: String, default: '' },
+  category: { type: String, default: '' },
+  author: { type: String, default: 'MapMyCareer360 Team' },
+  isPublished: { type: Boolean, default: true },
+  publishedAt: { type: Date, default: Date.now },
+}, { timestamps: true });
+blogPostSchema.index({ isPublished: 1, publishedAt: -1 });
 
+const BlogPost = model('BlogPost', blogPostSchema);
+
+function slugify(text) {
+  return String(text || '').toLowerCase().trim()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'post';
+}
+async function uniqueBlogSlug(base, excludeId) {
+  let slug = slugify(base), n = 1;
+  while (await BlogPost.exists({ slug, ...(excludeId ? { _id: { $ne: excludeId } } : {}) })) {
+    n += 1; slug = `${slugify(base)}-${n}`;
+  }
+  return slug;
+}
+
+// images only, 5 MB
+const blogUpload = multer({
+  storage,
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (req, file, cb) =>
+    /^image\/(jpeg|png|webp|gif)$/.test(file.mimetype) ? cb(null, true) : cb(new Error('Only JPG, PNG, WEBP or GIF images are allowed')),
+});
 
 
 // ---- Career Assessment (questions bank + attempts) ----
@@ -2593,6 +2628,97 @@ app.delete('/api/admin/promo-codes/:id', adminOnly, async (req, res) => {
   await PromoCode.findByIdAndDelete(req.params.id);
   res.json({ success: true, message: 'Promo code deleted' });
 });
+
+
+/* ============================================================================
+ *  BLOG (public + admin)
+ * ==========================================================================*/
+app.get('/api/blogs', cached('blogs', async (req, res) => {
+  const { page, limit, skip } = getPagination(req);
+  const filter = { isPublished: true };
+  if (req.query.category) filter.category = req.query.category;
+  const [posts, total] = await Promise.all([
+    BlogPost.find(filter).select('-content').sort({ publishedAt: -1 }).skip(skip).limit(limit).lean(),
+    BlogPost.countDocuments(filter),
+  ]);
+  res.set('Cache-Control', 'public, max-age=60');
+  paginatedResponse(res, { data: posts, total, page, limit, extraKey: 'posts' });
+}));
+
+app.get('/api/blogs/:slug', cached('blog-post', async (req, res) => {
+  const post = await BlogPost.findOne({ slug: req.params.slug, isPublished: true }).lean();
+  if (!post) return res.status(404).json({ success: false, message: 'Post not found' });
+  res.json({ success: true, post });
+}));
+
+/* ---- Admin ---- */
+app.get('/api/admin/blogs', adminOnly, async (req, res) => {
+  const { page, limit, skip } = getPagination(req);
+  const filter = {};
+  if (req.query.search) filter.title = { $regex: escapeRegex(String(req.query.search).slice(0, 60)), $options: 'i' };
+  const [posts, total] = await Promise.all([
+    BlogPost.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+    BlogPost.countDocuments(filter),
+  ]);
+  paginatedResponse(res, { data: posts, total, page, limit, extraKey: 'posts' });
+});
+
+// Upload an image to place INSIDE the article content - returns its URL
+app.post('/api/admin/blogs/upload-image', adminOnly, (req, res) => {
+  blogUpload.single('image')(req, res, (err) => {
+    if (err) return res.status(400).json({ success: false, message: err.code === 'LIMIT_FILE_SIZE' ? 'Image must be 5 MB or smaller' : err.message });
+    if (!req.file) return res.status(400).json({ success: false, message: 'No image received' });
+    res.status(201).json({ success: true, url: '/uploads/' + req.file.filename });
+  });
+});
+
+app.post('/api/admin/blogs', adminOnly, (req, res, next) => {
+  blogUpload.single('coverImage')(req, res, (err) => err ? res.status(400).json({ success: false, message: err.message }) : next());
+}, async (req, res) => {
+  try {
+    const { title, slug, excerpt, content, category, author, isPublished } = req.body;
+    if (!String(title || '').trim()) return res.status(400).json({ success: false, message: 'Title is required' });
+    const post = await BlogPost.create({
+      title: String(title).trim(),
+      slug: await uniqueBlogSlug(slug || title),
+      excerpt: excerpt || '', content: content || '',
+      category: category || '', author: author || 'MapMyCareer360 Team',
+      isPublished: isPublished === 'true' || isPublished === true,
+      coverImage: req.file ? '/uploads/' + req.file.filename : '',
+    });
+    cacheInvalidate('blog');
+    res.status(201).json({ success: true, post });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+app.put('/api/admin/blogs/:id', adminOnly, (req, res, next) => {
+  blogUpload.single('coverImage')(req, res, (err) => err ? res.status(400).json({ success: false, message: err.message }) : next());
+}, async (req, res) => {
+  try {
+    const updates = {};
+    ['title', 'excerpt', 'content', 'category', 'author'].forEach((k) => { if (req.body[k] !== undefined) updates[k] = req.body[k]; });
+    if (req.body.isPublished !== undefined) updates.isPublished = req.body.isPublished === 'true' || req.body.isPublished === true;
+    if (req.body.slug) updates.slug = await uniqueBlogSlug(req.body.slug, req.params.id);
+    if (req.body.removeCover === 'true') updates.coverImage = '';
+    if (req.file) updates.coverImage = '/uploads/' + req.file.filename;
+    const post = await BlogPost.findByIdAndUpdate(req.params.id, updates, { new: true, runValidators: true });
+    if (!post) return res.status(404).json({ success: false, message: 'Post not found' });
+    cacheInvalidate('blog');
+    res.json({ success: true, post });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+app.delete('/api/admin/blogs/:id', adminOnly, async (req, res) => {
+  await BlogPost.findByIdAndDelete(req.params.id);
+  cacheInvalidate('blog');
+  res.json({ success: true, message: 'Post deleted' });
+});
+
+
 
 /* ============================================================================
  *  CAREER ASSESSMENT
